@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { basename, join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -287,11 +287,14 @@ const commands = (processes: string[][]) => processes.map((args) => args.find((a
  */
 const FF_CHECK = process.platform === 'win32' ? ['diff'] : []
 
+/** Processo a mais da conferência de junção antes de trocar de branch ou de um merge comum, também só no Windows. */
+const SWITCH_CHECK = process.platform === 'win32' ? ['diff'] : []
+
 describe('GitRepository: processos git do checkout de branch remota', () => {
-  it('checkout de local: 2; de remota sem local: 4', async () => {
+  it('checkout de local: 2; de remota sem local: 4 (no Windows, um diff a mais em cada)', async () => {
     const t = await withRemoteBranches()
-    expect((await countGit(() => t.repo.checkout('x'))).processes).toHaveLength(2)
-    expect((await countGit(() => t.repo.checkout('origin/novo'))).processes).toHaveLength(4)
+    expect((await countGit(() => t.repo.checkout('x'))).processes).toHaveLength(2 + SWITCH_CHECK.length)
+    expect((await countGit(() => t.repo.checkout('origin/novo'))).processes).toHaveLength(4 + SWITCH_CHECK.length)
   })
 
   it('remoto com barra no nome: refs() e branches() seguem em 1 processo; de remota sem local, 4 (#295)', async () => {
@@ -301,20 +304,56 @@ describe('GitRepository: processos git do checkout de branch remota', () => {
     expect(refs.processes).toHaveLength(1)
     expect(refs.result.branches.find((b) => b.name === 'my/remote/novo')?.remote).toBe('my/remote')
     expect((await countGit(() => t.repo.branches())).processes).toHaveLength(1)
-    expect((await countGit(() => t.repo.checkout('my/remote/novo'))).processes).toHaveLength(4)
+    expect((await countGit(() => t.repo.checkout('my/remote/novo'))).processes).toHaveLength(4 + SWITCH_CHECK.length)
   })
 
-  it('contar o que falta (local sem o upstream clicado): 1; "Só trocar" continua em 2', async () => {
+  it('contar o que falta (local sem o upstream clicado): 1; "Só trocar" custa o mesmo que o checkout de local', async () => {
     const t = await withRemoteBranches()
     const counted = await countGit(() => t.repo.aheadBehind('refs/heads/x', 'refs/remotes/origin/x'))
     expect(commands(counted.processes)).toEqual(['rev-list'])
-    expect((await countGit(() => t.repo.checkout('x'))).processes).toHaveLength(2)
+    expect((await countGit(() => t.repo.checkout('x'))).processes).toHaveLength(2 + SWITCH_CHECK.length)
+  })
+
+  it('merge comum: 1 processo; no Windows, um diff antes', async () => {
+    const t = await withRemoteBranches()
+    const { result, processes } = await countGit(() => t.repo.merge('origin/x'))
+    expect(result.ok).toBe(true)
+    expect(commands(processes)).toEqual([...SWITCH_CHECK, 'merge'])
+  })
+
+  it('merge em outra branch: status, checkout e merge; no Windows, um diff antes da troca e outro antes do merge', async () => {
+    const t = await withRemoteBranches()
+    const { result, processes } = await countGit(() => t.repo.merge('origin/x', 'x'))
+    expect(result.ok).toBe(true)
+    expect(commands(processes)).toEqual(['status', ...SWITCH_CHECK, 'checkout', ...SWITCH_CHECK, 'merge'])
+  })
+
+  it('junção no caminho de um arquivo novo: no Windows a troca para no ls-files, sem checkout', async (ctx) => {
+    const t = await createRepo()
+    await t.commit('base', { 'a.txt': 'a\n' })
+    await t.git('checkout', '-q', '-b', 'x')
+    await t.commit('na x', { 'cache/item.txt': 'da x\n' })
+    await t.git('checkout', '-q', 'main')
+    writeFileSync(join(t.dir, '.git', 'info', 'exclude'), 'cache\n')
+    const outside = mkdtempSync(join(tmpdir(), 'gittools-link-'))
+    dirs.push(outside)
+    linkOrSkip(ctx, outside, join(t.dir, 'cache'), 'junction')
+    const windows = process.platform === 'win32'
+
+    const { processes } = await countGit(async () => {
+      const run = t.repo.checkout('x')
+      // Fora do Windows o git troca o link por uma pasta de verdade.
+      if (windows) await expect(run).rejects.toThrow('cache')
+      else await run
+    })
+
+    expect(commands(processes)).toEqual(windows ? ['show-ref', 'diff', 'ls-files'] : ['show-ref', 'checkout'])
   })
 
   it.each([
-    { on: 'main', mode: 'ff' as const, expected: ['symbolic-ref', 'fetch', 'checkout', ...FF_CHECK, 'merge'] },
+    { on: 'main', mode: 'ff' as const, expected: ['symbolic-ref', 'fetch', ...SWITCH_CHECK, 'checkout', ...FF_CHECK, 'merge'] },
     { on: 'x', mode: 'ff' as const, expected: ['symbolic-ref', 'fetch', ...FF_CHECK, 'merge'] },
-    { on: 'main', mode: 'merge' as const, expected: ['symbolic-ref', 'fetch', 'checkout', 'diff', 'merge'] },
+    { on: 'main', mode: 'merge' as const, expected: ['symbolic-ref', 'fetch', ...SWITCH_CHECK, 'checkout', 'diff', 'merge'] },
     { on: 'x', mode: 'merge' as const, expected: ['symbolic-ref', 'fetch', 'diff', 'merge'] }
   ])('atualizar ($mode) estando em $on', async ({ on, mode, expected }) => {
     const t = await withRemoteBranches()
@@ -367,19 +406,23 @@ describe('GitRepository: processos git do checkout de branch remota', () => {
     const t = await withRemoteBranches()
     await t.git('checkout', '-q', '--detach')
     const { processes } = await countGit(() => t.repo.checkoutAndUpdate('origin/x', 'ff'))
-    expect(commands(processes)).toEqual(['symbolic-ref', 'rev-parse', 'fetch', 'checkout', ...FF_CHECK, 'merge'])
+    expect(commands(processes)).toEqual(['symbolic-ref', 'rev-parse', 'fetch', ...SWITCH_CHECK, 'checkout', ...FF_CHECK, 'merge'])
   })
 
   it.each([
     // Recusado pela conferência de disco: o merge nem roda. O suspeito custa o `ls-files` e o segundo `diff`.
-    { why: 'arquivo no disco', mode: 'merge' as const, expected: ['symbolic-ref', 'fetch', 'checkout', 'diff', 'ls-files', 'diff', 'checkout'] },
+    {
+      why: 'arquivo no disco',
+      mode: 'merge' as const,
+      expected: ['symbolic-ref', 'fetch', ...SWITCH_CHECK, 'checkout', 'diff', 'ls-files', 'diff', 'checkout']
+    },
     // No Windows o avanço rápido passa pela mesma conferência, então recusa antes do `merge`.
     {
       why: 'arquivo no disco no avanço rápido (Windows) ou recusa do git',
       mode: 'ff' as const,
       expected:
         process.platform === 'win32'
-          ? ['symbolic-ref', 'fetch', 'checkout', 'diff', 'ls-files', 'diff', 'checkout']
+          ? ['symbolic-ref', 'fetch', 'diff', 'checkout', 'diff', 'ls-files', 'diff', 'checkout']
           : ['symbolic-ref', 'fetch', 'checkout', 'merge', 'checkout']
     }
   ])('recusa com volta soma só a volta, sem status: $why', async ({ mode, expected }) => {

@@ -1,4 +1,4 @@
-import { lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { afterEach, describe, expect, it, type TestContext } from 'vitest'
@@ -112,6 +112,35 @@ async function folderSwappedForLink(ctx: TestContext, mode: (typeof MODES)[numbe
   linkOrSkip(ctx, outside, join(t.dir, 'd'), 'junction')
   await t.publish({ 'd/dois.txt': '2\n' })
   return { t, outside }
+}
+
+/**
+ * Histórico cruzado: a `main` (sem cache/item.txt) e a `x` (com) têm duas bases, b1 (mantém o arquivo) e b2 (removeu).
+ * As datas fixam qual delas o `git diff main...x` escolhe: nas duas ordens, uma delas é a b1, em que a `x` parece não
+ * ter mexido no arquivo, embora o merge o crie.
+ */
+async function crissCross(t: Awaited<ReturnType<typeof withRemote>>, newer: 'b1' | 'b2') {
+  const commitOn = async (day: number, message: string) => {
+    const date = `2026-01-0${day}T00:00:00Z`
+    await runGit(t.dir, ['commit', '-q', '-m', message], { env: { GIT_COMMITTER_DATE: date } })
+  }
+  await t.commit('cache', { 'cache/item.txt': 'da base\n' })
+  await t.git('checkout', '-q', '-b', 'b1')
+  t.write('um.txt', '1\n')
+  await t.git('add', '-A')
+  await commitOn(newer === 'b1' ? 3 : 2, 'b1 mantém')
+  await t.git('checkout', '-q', '-b', 'b2', 'main')
+  await t.git('rm', '-q', '-r', 'cache')
+  await commitOn(newer === 'b2' ? 3 : 2, 'b2 remove')
+  await t.git('checkout', '-q', '-B', 'main', 'b2')
+  await t.git('merge', '-q', '--no-edit', 'b1')
+  await t.git('checkout', '-q', '-B', 'x', 'b1')
+  await t.git('merge', '-q', '--no-commit', '--no-ff', 'b2')
+  await t.git('checkout', 'b1', '--', 'cache')
+  await t.git('commit', '-q', '-m', 'x fica com o arquivo')
+  await t.git('checkout', '-q', 'main')
+  expect((await t.git('merge-base', '--all', 'main', 'x')).trim().split('\n')).toHaveLength(2)
+  expect(await t.git('ls-tree', '-r', '--name-only', 'main')).not.toContain('cache')
 }
 
 describe('aheadBehind', () => {
@@ -747,4 +776,298 @@ describe('checkout com remoto de barra no nome (#295)', () => {
     expect(await messageOf(t.repo.checkout('my/remote/-f'))).toBe('Branch inválida: "-f"')
     expect(await t.snapshot()).toEqual(before)
   })
+})
+
+describe('junção no caminho de um arquivo novo (troca e merge comum)', () => {
+  type Remote = Awaited<ReturnType<typeof withRemote>>
+
+  /**
+   * Na `main`, uma junção ignorada em `link` leva a uma pasta de fora, e a `x` local (ou o que `arrange` montar) tem um
+   * arquivo dentro desse caminho. Para o git do Windows a junção é pasta comum: ele gravaria o arquivo novo através
+   * dela, fora do repositório.
+   */
+  async function withJunction(
+    ctx: TestContext,
+    {
+      content,
+      link = 'cache',
+      arrange = (t: Remote) => t.commitLocal({ [`${link}/item.txt`]: 'da x\n' })
+    }: { content?: string; link?: string; arrange?: (t: Remote) => Promise<unknown> } = {}
+  ) {
+    const t = await withRemote()
+    await arrange(t)
+    t.exclude('cache')
+    const outside = tempDir()
+    if (content !== undefined) writeFileSync(join(outside, 'item.txt'), content)
+    linkOrSkip(ctx, outside, join(t.dir, link), 'junction')
+    return { t, outside }
+  }
+
+  /**
+   * No Windows a operação tem de ser recusada sem mexer em nada. Fora dele o git troca o link por uma pasta de verdade
+   * ou recusa, e tanto faz. Em toda plataforma nada muda do lado de fora: essa conferência vem primeiro, para que a
+   * falha mostre a gravação fora do repositório, e não só a mensagem que faltou.
+   */
+  async function expectRefusedOnWindows(run: () => Promise<unknown>, t: Remote, outside: string, link = 'cache') {
+    // Numa branch sem commit não há sha: com `-q --verify` a leitura sai vazia em vez de falhar.
+    const head = async () => ({
+      branch: await t.current(),
+      sha: (await runGit(t.dir, ['rev-parse', '-q', '--verify', 'HEAD'], { okExitCodes: [0, 1] })).stdout.trim()
+    })
+    const before = await head()
+    const outsideBefore = workingFiles(outside)
+
+    const running = run()
+    await running.catch(() => undefined)
+
+    expect(workingFiles(outside)).toEqual(outsideBefore)
+    if (process.platform !== 'win32') return
+    const [message, ...listed] = (await messageOf(running)).split('\n')
+    expect(message).toContain('seriam sobrescritos')
+    expect(listed).toEqual([link])
+    expect(await head()).toEqual(before)
+    expect(lstatSync(join(t.dir, link)).isSymbolicLink()).toBe(true)
+  }
+
+  const refused: (Parameters<typeof withJunction>[1] & { name: string; run: (t: Remote) => Promise<unknown> })[] = [
+    { name: 'checkout de uma branch local', run: (t) => t.repo.checkout('x') },
+    { name: 'checkout com um arquivo de mesmo nome do lado de fora', content: 'meu\n', run: (t) => t.repo.checkout('x') },
+    {
+      name: 'checkout de uma remota sem local, que cria a local',
+      arrange: async (t) => {
+        await t.publish({ 'cache/item.txt': 'da x\n' })
+        await t.git('fetch', '-q', 'origin')
+        await t.git('branch', '-q', '-D', 'x')
+      },
+      run: (t) => t.repo.checkout('origin/x')
+    },
+    { name: 'checkout de um commit, com o HEAD destacado', run: async (t) => t.repo.checkout(await t.rev('x')) },
+    {
+      // A branch vence no checkout: olhar a tag, que está na `main`, não acharia arquivo novo nenhum.
+      name: 'checkout de uma branch com uma tag de mesmo nome na main',
+      arrange: async (t) => {
+        await t.commitLocal({ 'cache/item.txt': 'da x\n' })
+        await t.git('tag', 'x', 'main')
+      },
+      run: (t) => t.repo.checkout('x')
+    },
+    // O arquivo já está na local: quem gravaria é a troca que vem antes da atualização.
+    ...MODES.map((mode) => ({
+      name: `trocar e atualizar (${mode}) com o arquivo já na local`,
+      arrange: async (t: Remote) => {
+        await t.commitLocal({ 'cache/item.txt': 'da x\n' })
+        await t.git('push', '-q', 'origin', 'x')
+      },
+      run: (t: Remote) => t.repo.checkoutAndUpdate('origin/x', mode)
+    })),
+    { name: 'merge em avanço rápido', run: (t) => t.repo.merge('x') },
+    {
+      name: 'merge com a main divergida',
+      arrange: async (t) => {
+        await t.commitLocal({ 'cache/item.txt': 'da x\n' })
+        await t.commit('só na main', { 'main.txt': 'm\n' })
+      },
+      run: (t) => t.repo.merge('x')
+    },
+    { name: 'merge sem avanço rápido', run: (t) => t.repo.merge('x', undefined, true) },
+    { name: 'merge em outra branch, em que a troca é quem gravaria', run: (t) => t.repo.merge('main', 'x') },
+    {
+      name: 'checkout a partir de uma branch sem commit',
+      arrange: async (t) => {
+        await t.commitLocal({ 'cache/item.txt': 'da x\n' })
+        await t.git('checkout', '-q', '--orphan', 'vazia')
+        await t.git('rm', '-rfq', '.')
+      },
+      run: (t) => t.repo.checkout('x')
+    },
+    {
+      name: 'arquivo novo numa subpasta da junção',
+      arrange: (t) => t.commitLocal({ 'cache/sub/item.txt': 'da x\n' }),
+      run: (t) => t.repo.checkout('x')
+    },
+    {
+      name: 'junção numa pasta mais funda',
+      link: 'dir/cache',
+      arrange: async (t) => {
+        await t.commit('pasta', { 'dir/a.txt': 'a\n' })
+        await t.commitLocal({ 'dir/cache/item.txt': 'da x\n' })
+      },
+      run: (t) => t.repo.checkout('x')
+    },
+    {
+      // Sem local nem ref com esse nome: é o git que acha a remota e cria a local.
+      name: 'checkout pelo nome de uma branch que só existe no remoto',
+      arrange: async (t) => {
+        await t.serverGit('checkout', '-q', '-b', 'novo')
+        await t.publish({ 'cache/item.txt': 'do remoto\n' }, [], 'novo')
+        await t.git('fetch', '-q', 'origin')
+      },
+      run: (t) => t.repo.checkout('novo')
+    },
+    // Com duas bases, o diff contra uma só daria o arquivo por intocado.
+    ...(['b1', 'b2'] as const).map((newer) => ({
+      name: `merge com histórico cruzado (${newer} mais novo)`,
+      arrange: (t: Remote) => crissCross(t, newer),
+      run: (t: Remote) => t.repo.merge('x')
+    })),
+    {
+      // Sem branch `v1`, o git lê o nome como tag.
+      name: 'merge em um destino que é tag',
+      arrange: async (t) => {
+        await t.commitLocal({ 'cache/item.txt': 'da x\n' })
+        await t.git('tag', 'v1', 'x')
+      },
+      run: (t) => t.repo.merge('main', 'v1')
+    },
+    {
+      // A ida não grava nada em cache/, mas a volta, depois da recusa pelo a.txt, gravaria.
+      name: 'atualizar saindo de uma branch cuja pasta foi só tirada do índice',
+      arrange: async (t) => {
+        await t.commit('pasta', { 'cache/item.txt': 'da main\n' })
+        await t.git('rm', '-q', '-r', '--cached', 'cache')
+        rmSync(join(t.dir, 'cache'), { recursive: true })
+        await t.publish({ 'a.txt': 'do remoto\n' })
+        t.write('a.txt', 'sem commit\n')
+      },
+      run: (t) => t.repo.checkoutAndUpdate('origin/x', 'ff')
+    }
+  ]
+
+  for (const { name, run, ...options } of refused) {
+    it(`não grava através da junção: ${name}`, async (ctx) => {
+      const { t, outside } = await withJunction(ctx, options)
+      await expectRefusedOnWindows(() => run(t), t, outside, options.link)
+    })
+  }
+
+  for (const newer of ['b1', 'b2'] as const) {
+    it(`atualizar com histórico cruzado não sobrescreve um ignorado (${newer} mais novo)`, async () => {
+      const t = await withRemote()
+      await crissCross(t, newer)
+      await t.git('push', '-q', 'origin', 'x')
+      await t.git('branch', '-q', '-f', 'x', 'main')
+      t.exclude('cache')
+      t.write('cache/item.txt', 'meu\n')
+
+      const message = await messageOf(t.repo.checkoutAndUpdate('origin/x', 'merge'))
+
+      expect(message).toContain('cache/item.txt')
+      expect(readFileSync(join(t.dir, 'cache', 'item.txt'), 'utf8')).toBe('meu\n')
+    })
+  }
+
+  it('checkout de uma remota sem local, com uma tag de mesmo nome: vem a remota, não a tag', async () => {
+    const t = await withRemote()
+    await t.commitLocal({ 'cache/item.txt': 'da tag\n' })
+    await t.git('tag', 'origin/x', 'x')
+    await t.git('branch', '-q', '-D', 'x')
+
+    await t.repo.checkout('origin/x')
+
+    expect(await t.current()).toBe('x')
+    expect(await t.rev('HEAD')).toBe(await t.rev('refs/remotes/origin/x'))
+    expect((await t.git('for-each-ref', '--format=%(upstream)', 'refs/heads/x')).trim()).toBe('refs/remotes/origin/x')
+    expect(existsSync(join(t.dir, 'cache'))).toBe(false)
+  })
+
+  /** A pasta rastreada `d` sai do disco e entra uma junção para uma pasta de fora que já tem o mesmo um.txt. */
+  function swapForLink(ctx: TestContext, t: Remote) {
+    const outside = tempDir()
+    writeFileSync(join(outside, 'um.txt'), '1\n')
+    rmSync(join(t.dir, 'd'), { recursive: true })
+    linkOrSkip(ctx, outside, join(t.dir, 'd'), 'junction')
+    return outside
+  }
+
+  // Junção no lugar de pasta com arquivos rastreados é escolha de quem usa o repositório (ver `looseLinks`): no Windows
+  // a operação segue; fora dele é o próprio git que recusa.
+  const accepted = [
+    { name: 'checkout', diverged: false, branch: 'x', run: (t: Remote) => t.repo.checkout('x') },
+    ...[false, true].map((diverged) => ({
+      name: diverged ? 'merge com a main divergida' : 'merge em avanço rápido',
+      diverged,
+      branch: 'main',
+      run: async (t: Remote) => expect((await t.repo.merge('x')).ok).toBe(true)
+    }))
+  ]
+
+  for (const { name, diverged, branch, run } of accepted) {
+    it(`junção no lugar de uma pasta rastreada não vira recusa: ${name}`, async (ctx) => {
+      const t = await withRemote()
+      await t.commit('pasta', { 'd/um.txt': '1\n' })
+      await t.git('branch', '-f', 'x', 'main')
+      await t.commitLocal({ 'd/dois.txt': '2\n' })
+      if (diverged) await t.commit('só na main', { 'main.txt': 'm\n' })
+      const outside = swapForLink(ctx, t)
+
+      if (process.platform === 'win32') {
+        await run(t)
+        expect(await t.current()).toBe(branch)
+        expect(readFileSync(join(outside, 'dois.txt'), 'utf8')).toBe('2\n')
+      } else {
+        await expect(run(t)).rejects.toThrow()
+        expect(lstatSync(join(t.dir, 'd')).isSymbolicLink()).toBe(true)
+        expect(workingFiles(outside)).toEqual({ 'um.txt': '1\n' })
+      }
+    })
+  }
+
+  it('atualização recusada depois de sair de uma branch com junção em pasta rastreada: volta', async (ctx) => {
+    const t = await withRemote()
+    // Só a `main` tem a pasta: voltar para ela grava o um.txt outra vez, e a junção de antes não pode barrar a volta.
+    await t.commit('pasta', { 'd/um.txt': '1\n' })
+    const outside = swapForLink(ctx, t)
+    await t.publish({ 'a.txt': 'do remoto\n' })
+    t.write('a.txt', 'sem commit\n')
+
+    const message = await messageOf(t.repo.checkoutAndUpdate('origin/x', 'ff'))
+
+    if (process.platform === 'win32') {
+      // Ao sair da `main`, o git de lá apaga o um.txt rastreado através da junção e a desfaz; a volta recria a pasta de
+      // verdade. O conteúdo rastreado fica no repositório, e nada novo aparece do lado de fora.
+      expect(lstatSync(join(t.dir, 'd')).isSymbolicLink()).toBe(false)
+      expect(readFileSync(join(t.dir, 'd', 'um.txt'), 'utf8')).toBe('1\n')
+      expect(workingFiles(outside)).toEqual({})
+      expect(message).toContain('a.txt')
+      expect(await t.current()).toBe('main')
+      expect((await t.git('status', '--porcelain')).trimEnd()).toBe(' M a.txt')
+    } else {
+      expect(workingFiles(outside)).toEqual({ 'um.txt': '1\n' })
+      // Aqui o link é um arquivo no lugar da pasta, e o próprio git recusa: o recente já na ida, o antigo só na volta (e a
+      // mensagem avisa que ficou na x).
+      const stayed = message.includes('Não foi possível voltar: você ficou na branch x.')
+      expect(await t.current()).toBe(stayed ? 'x' : 'main')
+      expect(lstatSync(join(t.dir, 'd')).isSymbolicLink()).toBe(true)
+    }
+  })
+
+  it('merge: pasta que a local deixou de rastrear e a x não tocou não impede', async (ctx) => {
+    const { t, outside } = await withJunction(ctx, {
+      content: 'meu\n',
+      arrange: async (t) => {
+        await t.commit('pasta', { 'cache/item.txt': 'base\n' })
+        await t.git('branch', '-f', 'x', 'main')
+        await t.git('rm', '-q', '-r', 'cache')
+        await t.git('commit', '-q', '-m', 'deixa de rastrear')
+        await t.commitLocal({ 'outro.txt': 'o\n' })
+      }
+    })
+
+    expect((await t.repo.merge('x')).ok).toBe(true)
+
+    expect(workingFiles(outside)).toEqual({ 'item.txt': 'meu\n' })
+    expect(lstatSync(join(t.dir, 'cache')).isSymbolicLink()).toBe(true)
+  })
+
+  for (const operation of ['checkout', 'merge'] as const) {
+    it(`junção que nada tem com o que muda não impede o ${operation}`, async (ctx) => {
+      const { t, outside } = await withJunction(ctx, { content: 'meu\n', arrange: (t) => t.commitLocal({ 'outro.txt': 'o\n' }) })
+
+      await t.repo[operation]('x')
+
+      expect(readFileSync(join(t.dir, 'outro.txt'), 'utf8')).toBe('o\n')
+      expect(workingFiles(outside)).toEqual({ 'item.txt': 'meu\n' })
+      expect(lstatSync(join(t.dir, 'cache')).isSymbolicLink()).toBe(true)
+    })
+  }
 })

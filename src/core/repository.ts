@@ -464,6 +464,12 @@ const REFUSED_FILES_SHOWN = 10
 /** Conferências de disco ao mesmo tempo antes de um merge. */
 const DISK_CHECKS_AT_ONCE = 8
 
+/**
+ * O que a conferência de junção vai acompanhar: a troca (`switch`), a troca que pode ter de ser desfeita (`round-trip`,
+ * a ida do `checkoutAndUpdate`) ou o merge comum.
+ */
+type LinkCheck = 'switch' | 'round-trip' | 'merge'
+
 /** O caminho e as pastas acima dele: `a/b/c` dá `a`, `a/b` e `a/b/c`. */
 function withParents(path: string): string[] {
   const names = path.split('/')
@@ -1152,8 +1158,12 @@ export class GitRepository implements RepoApi {
     return exitCode === 0
   }
 
-  /** `git checkout` com as recusas conhecidas traduzidas. */
-  private async switchTo(args: string[]): Promise<void> {
+  /**
+   * `git checkout` com as recusas conhecidas traduzidas. `target` é o que a troca vai pôr no disco, para a conferência
+   * de junção: a ref completa quando é branch, porque o `checkout` prefere a branch e o `diff` prefere a tag homônima.
+   */
+  private async switchTo(args: string[], target?: string, check?: LinkCheck): Promise<void> {
+    if (target) await this.assertNoLooseLinks(target, check)
     try {
       await this.git(['checkout', ...args])
     } catch (error) {
@@ -1163,15 +1173,17 @@ export class GitRepository implements RepoApi {
 
   async checkout(ref: string): Promise<void> {
     assertRef(ref)
-    if (!(await this.refExists(`refs/heads/${ref}`)) && (await this.refExists(`refs/remotes/${ref}`))) {
+    const isBranch = await this.refExists(`refs/heads/${ref}`)
+    if (!isBranch && (await this.refExists(`refs/remotes/${ref}`))) {
       const local = (await this.splitRemote(ref))?.branch ?? ref
       assertRef(local, 'branch')
-      if (await this.refExists(`refs/heads/${local}`)) await this.switchTo([local, '--'])
+      if (await this.refExists(`refs/heads/${local}`)) await this.switchTo([local, '--'], `refs/heads/${local}`)
       // O nome da local vai explícito: `--track <ref>` cortaria na primeira barra e criaria `remote/x` em `my/remote`.
-      else await this.switchTo(['-b', local, '--track', `refs/remotes/${ref}`, '--'])
+      // A ref completa, a mesma conferida: pelo nome curto, uma tag `origin/x` disputaria com a remota.
+      else await this.switchTo(['-b', local, '--track', `refs/remotes/${ref}`, '--'], `refs/remotes/${ref}`)
       return
     }
-    await this.switchTo([ref, '--'])
+    await this.switchTo([ref, '--'], isBranch ? `refs/heads/${ref}` : ref)
   }
 
   /** A branch em que o HEAD está (`refs/heads/x`); null se destacado. */
@@ -1186,6 +1198,8 @@ export class GitRepository implements RepoApi {
    */
   private async returnTo(origin: string, branch: string, reason: unknown): Promise<void> {
     try {
+      // Sem a conferência de junção, de propósito: a ida já recusou a junção solta no caminho do que a volta recria.
+      // A que sobra é a pasta rastreada da origem (aceita), e recusar a volta deixaria a pessoa presa na outra branch.
       await this.switchTo(['--no-overwrite-ignore', origin, '--'])
     } catch {
       if ((await this.headRef()) === `refs/heads/${branch}`) throw new Error(`${reasonOf(reason)}\n${t('core.stayedOn', { branch })}`)
@@ -1227,7 +1241,7 @@ export class GitRepository implements RepoApi {
     const switched = current !== `refs/heads/${branch}`
     if (switched) {
       try {
-        await this.switchTo(['--no-overwrite-ignore', branch, '--'])
+        await this.switchTo(['--no-overwrite-ignore', branch, '--'], `refs/heads/${branch}`, 'round-trip')
       } catch (error) {
         // Erro que não é recusa conhecida pode vir de um hook `post-checkout`, com a troca já feita.
         if (error instanceof GitError && (await this.headRef()) === `refs/heads/${branch}`) await this.returnTo(origin, branch, error)
@@ -1262,8 +1276,7 @@ export class GitRepository implements RepoApi {
    * Custa 1 processo no caso comum e até 4 quando há suspeito no disco.
    */
   private async assertNothingOverwritten(target: string): Promise<void> {
-    const { stdout } = await this.git(['diff', '-z', '--name-only', '--no-renames', '--diff-filter=A', 'HEAD', target, '--'])
-    const added = stdout.split('\0').filter(Boolean)
+    const added = await this.addedPaths(['HEAD', target])
     const { found, links } = await this.entriesOnDisk(added)
     if (found.length === 0) return
     // Sem opção de exclusão, `--others` lista os não rastreados e os ignorados. `icase`: onde o disco não diferencia
@@ -1277,12 +1290,7 @@ export class GitRepository implements RepoApi {
     const { loose, covered } = await this.looseLinks(links, untracked)
     if (untracked.length === 0 && loose.length === 0) return
     // Só conta o que o remoto mexeu desde a base: o que a local deixou de rastrear e o remoto não tocou fica como está.
-    const remoteChanges = splitNul(
-      await this.gitInBatches(
-        ['--literal-pathspecs', 'diff', '-z', '--name-only', '--no-renames', `HEAD...${target}`, '--'],
-        found
-      )
-    )
+    const remoteChanges = (await this.changedSinceBase(target, found)) ?? [...found, ...added]
     const changed = new Set(remoteChanges.flatMap(withParents))
     const counting = new Set(found.filter((path) => changed.has(path)).map((path) => path.toLowerCase()))
     const remote = this.addedByRemote(added, remoteChanges)
@@ -1298,6 +1306,70 @@ export class GitRepository implements RepoApi {
       ...loose.filter((link) => counting.has(link.toLowerCase()))
     ]
     if (blocked.length > 0) throw overwriteRefusal([...new Set(blocked)].sort())
+  }
+
+  /** Caminhos que o segundo lado de `revs` tem e o primeiro não; com `AD`, também os que só o primeiro tem. */
+  private async addedPaths(revs: string[], options: string[] = [], filter: 'A' | 'AD' = 'A'): Promise<string[]> {
+    const args = ['diff', ...options, '-z', '--name-only', '--no-renames', `--diff-filter=${filter}`, ...revs, '--']
+    return (await this.git(args)).stdout.split('\0').filter(Boolean)
+  }
+
+  /**
+   * O que `target` mexeu, dentro de `paths`, desde a base comum com o HEAD; null quando há mais de uma base. O `diff`
+   * compara com uma só e pode dar por intocado um arquivo que o merge cria: aí quem chama trata tudo como mexido. Quem
+   * avisa é o próprio git; o anterior ao 2.28 não avisa (limite conhecido). O preço é recusar, com várias bases, também
+   * o que a local deixou de rastrear e o outro lado não tocou: erra para o lado que não perde arquivo.
+   */
+  private async changedSinceBase(target: string, paths: readonly string[]): Promise<string[] | null> {
+    const prefix = ['--literal-pathspecs', 'diff', '-z', '--name-only', '--no-renames', `HEAD...${target}`, '--']
+    const results = await this.gitInBatches(prefix, paths)
+    return results.some((r) => r.stderr.includes('multiple merge bases')) ? null : splitNul(results)
+  }
+
+  /**
+   * Antes de uma troca de branch ou de um merge, só no Windows: para o git de lá uma junção é pasta comum, e o arquivo
+   * novo de `target` seria gravado através dela, fora do repositório. Só recusa junção solta (ver `looseLinks`).
+   * No `round-trip` conta também o que a volta teria de recriar; no `merge`, só o que o outro lado mexeu desde a base.
+   * Custa 1 processo no caso comum.
+   */
+  private async assertNoLooseLinks(target: string, check: LinkCheck = 'switch'): Promise<void> {
+    if (process.platform !== 'win32') return
+    let written: string[]
+    let born = true
+    try {
+      written = await this.addedPaths(['HEAD', target], [], check === 'round-trip' ? 'AD' : 'A')
+    } catch (error) {
+      if (!(error instanceof GitError)) throw error
+      born = false
+      try {
+        // HEAD sem commit: o índice faz de origem. Só nesse caso, porque com HEAD ele acusaria o que foi só tirado dele.
+        written = await this.addedPaths([target], ['--cached', '-R'])
+      } catch (failure) {
+        if (!(failure instanceof GitError)) throw failure
+        // `target` não é um commit, e quem dá a mensagem é o git. Antes, os palpites dele na troca.
+        if (check === 'merge') return
+        const name = target.replace(/^refs\/heads\//, '')
+        // Sem a branch, o git ainda pode ler o nome curto como tag ou sha.
+        if (name !== target) return this.assertNoLooseLinks(name, check)
+        // Com glob não é nome de branch, e o padrão abaixo casaria com refs alheias.
+        if (/[*?[\\]/.test(name)) return
+        // Sem local, `checkout nome` cria uma a partir da remota de mesmo nome. `**`, e não `*`: o remoto pode ter barra.
+        const { stdout } = await this.git(['for-each-ref', '--format=%(refname)', `refs/remotes/**/${name}`])
+        for (const ref of stdout.split('\n').filter(Boolean)) await this.assertNoLooseLinks(ref, check)
+        return
+      }
+    }
+    const { links } = await this.entriesOnDisk(written)
+    let { loose } = await this.looseLinks(links, [])
+    if (check === 'merge' && born) {
+      // Sem link solto a lista é vazia e nenhum processo sai.
+      const changes = await this.changedSinceBase(target, loose)
+      if (changes) {
+        const changed = new Set(changes.flatMap(withParents).map((path) => path.toLowerCase()))
+        loose = loose.filter((link) => changed.has(link.toLowerCase()))
+      }
+    }
+    if (loose.length > 0) throw overwriteRefusal([...loose].sort())
   }
 
   /**
@@ -1388,6 +1460,7 @@ export class GitRepository implements RepoApi {
     assertRef(target, 'branch')
     const status = await this.status()
     if (!status.detached && status.branch === target) return
+    await this.assertNoLooseLinks(`refs/heads/${target}`)
     await this.git(['checkout', target, '--'])
   }
 
@@ -1453,6 +1526,10 @@ export class GitRepository implements RepoApi {
   async merge(ref: string, target?: string, noFastForward = false): Promise<OperationResult> {
     assertRef(ref)
     if (target) await this.ensureOnBranch(target)
+    // Fora do `try`: a recusa não muda nada, e o `conflictResult` pagaria um `status` à toa. Limite conhecido: se a local
+    // renomeou uma pasta, o git pode levar o arquivo novo do outro lado para a pasta renomeada (merge.directoryRenames),
+    // caminho que a conferência não vê. Não desligamos porque mudaria o resultado do merge comum.
+    await this.assertNoLooseLinks(ref, 'merge')
     try {
       await this.git(['merge', '--no-edit', ...(noFastForward ? ['--no-ff'] : []), ref])
       return { ok: true, message: t('core.mergeDone', { ref }), conflicts: [] }
