@@ -1,4 +1,4 @@
-import { createElement, lazy, useState, type ComponentType } from 'react'
+import { createElement, useEffect, useState, type ComponentType } from 'react'
 
 /** Tela que pode ser baixada antes de aparecer: `Screen` é o componente, `preload` baixa o pedaço sem desenhar nada. */
 export interface AheadScreen<C> {
@@ -8,10 +8,14 @@ export interface AheadScreen<C> {
 }
 
 /**
- * Tela num pedaço que talvez já tenha chegado. Se chegou (pelo `preload` ou pela primeira abertura), o componente
- * real é desenhado na hora, sem `lazy`: o `lazy` mostraria a reserva mesmo com o arquivo baixado, e o React pode
- * segurar a troca por até 300 ms (limite entre reservas). Se não chegou, o `lazy` mostra a reserva do Suspense de
- * quem usa.
+ * Tela num pedaço que talvez já tenha chegado. Se chegou (pelo `preload` ou por uma abertura anterior), o componente
+ * real é desenhado na primeira renderização. Se não chegou, a tela desenha nada e pede o pedaço num efeito; quando
+ * ele chega, ela aparece.
+ *
+ * Não há `lazy` nem Suspense: o React pode segurar a troca por até 300 ms (limite entre reservas) mesmo com o arquivo
+ * já baixado, e a reserva de um Suspense ocupa o lugar da tela. Sem Suspense, uma falha ao carregar não passa pelo
+ * React como erro de desenho: ela fica como rejeição não tratada, que `useUnhandledErrors` mostra aos poucos e agrupa,
+ * e a interface continua de pé. Cada montagem tenta de novo, porque a tentativa falha é zerada.
  */
 export function screenAhead<C extends ComponentType<any>>(load: () => Promise<C>): AheadScreen<C> {
   let ready: C | null = null
@@ -19,8 +23,7 @@ export function screenAhead<C extends ComponentType<any>>(load: () => Promise<C>
   let attempt: Promise<C> | null = null
   const fetchOnce = (): Promise<C> => {
     if (attempt === null) {
-      // `new Promise` transforma um `load` que lança na hora em rejeição, sem derrubar quem chamou.
-      attempt = new Promise<C>((resolver) => resolver(load())).then(
+      attempt = load().then(
         (component) => {
           ready = component
           return component
@@ -33,12 +36,22 @@ export function screenAhead<C extends ComponentType<any>>(load: () => Promise<C>
     }
     return attempt
   }
-  const Lazy = lazy(() => fetchOnce().then((component) => ({ default: component })))
 
-  /** A escolha é fixada na montagem: trocar depois remontaria a tela e perderia o estado dela. */
+  /** O componente real é guardado no estado: uma função não pode ser passada a `setState` direto (seria tratada como atualização). */
   function Screen(props: object) {
-    const [Chosen] = useState<ComponentType<any>>(() => ready ?? Lazy)
-    return createElement(Chosen, props)
+    const [Loaded, setLoaded] = useState<C | null>(() => ready)
+    useEffect(() => {
+      if (Loaded !== null) return
+      let cancelled = false
+      // Sem `catch`: a falha vira rejeição não tratada, e o aviso dela fica com `useUnhandledErrors`.
+      fetchOnce().then((component) => {
+        if (!cancelled) setLoaded(() => component)
+      })
+      return () => {
+        cancelled = true
+      }
+    }, [Loaded])
+    return Loaded === null ? null : createElement(Loaded, props)
   }
 
   return {

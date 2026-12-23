@@ -1455,14 +1455,10 @@ function RepoView({ repo, several, workspace, settings, onSummary, notify, appMo
         <CommitPanesPane locale={locale} selected={selected} focus={fileFocus} wip={wipFocus} />
       </WhenShown>
       <WhenShown views={CHANGES_VIEWS}>
-        <Suspense fallback={null}>
-          <ChangesViewPane locale={locale} />
-        </Suspense>
+        <ChangesViewPane locale={locale} />
       </WhenShown>
       <WhenShown views={FILES_VIEWS}>
-        <Suspense fallback={null}>
-          <FilesPanesPane locale={locale} path={filePath} onPath={setFilePath} />
-        </Suspense>
+        <FilesPanesPane locale={locale} path={filePath} onPath={setFilePath} />
       </WhenShown>
       <WhenShown views={COMPARE_VIEWS}>
         <Suspense fallback={null}>
@@ -1470,9 +1466,7 @@ function RepoView({ repo, several, workspace, settings, onSummary, notify, appMo
         </Suspense>
       </WhenShown>
       <PaneSlot id="gitlog">
-        <Suspense fallback={null}>
-          <GitLogViewPane locale={locale} />
-        </Suspense>
+        <GitLogViewPane locale={locale} />
       </PaneSlot>
       {tourOpen && (
         <Suspense fallback={null}>

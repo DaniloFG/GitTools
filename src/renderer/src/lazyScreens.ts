@@ -23,7 +23,8 @@ interface PaneProps {
 
 /**
  * Alterações, Arquivos e Git log: um pedaço só (workScreens.ts), baixado uma vez para as três. Estes componentes são
- * funções (não `ComponentType`) porque `paneMemo` em App.tsx as recebe assim.
+ * funções (não `ComponentType`) porque `paneMemo` em App.tsx as recebe assim. Desenham sem Suspense: quem as usa não
+ * põe reserva (ver `screenAhead` em lazyAhead.ts).
  */
 const loadWorkScreens = () => import('./workScreens')
 const changesScreen = screenAhead<(props: PaneProps) => ReactNode>(() => loadWorkScreens().then((m) => m.ChangesView))

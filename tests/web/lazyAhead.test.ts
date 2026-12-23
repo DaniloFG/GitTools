@@ -1,4 +1,4 @@
-import { createElement, Suspense, type ComponentType } from 'react'
+import { createElement, type ComponentType } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it, vi } from 'vitest'
 import { screenAhead } from '../../src/renderer/src/lazyAhead'
@@ -10,14 +10,13 @@ interface Props {
 /** Componente de mentira: a tela real que o pedaço devolveria. */
 const Fake: ComponentType<Props> = (props) => createElement('p', null, props.label)
 
-/** Desenha dentro de um Suspense com reserva, para que um `lazy` pendente apareça como "reserva" no HTML. */
-const render = (Screen: ComponentType<Props>) =>
-  renderToStaticMarkup(createElement(Suspense, { fallback: createElement('i', null, 'reserva') }, createElement(Screen, { label: 'x' })))
+/** HTML da tela com as props de teste. A renderização de servidor não roda efeitos: sem o pedaço, a tela é vazia. */
+const render = (Screen: ComponentType<Props>) => renderToStaticMarkup(createElement(Screen, { label: 'x' }))
 
 describe('screenAhead', () => {
-  it('antes do preload mostra a reserva do Suspense', () => {
+  it('antes do preload não desenha nada', () => {
     const { Screen } = screenAhead<ComponentType<Props>>(() => Promise.resolve(Fake))
-    expect(render(Screen)).toBe('<i>reserva</i>')
+    expect(render(Screen)).toBe('')
   })
 
   it('depois de await preload() desenha o conteúdo com as props, de forma síncrona', async () => {
@@ -45,8 +44,8 @@ describe('screenAhead', () => {
     })
     const { Screen, preload } = screenAhead<ComponentType<Props>>(load)
     await expect(preload()).resolves.toBeUndefined()
-    // Depois da falha a reserva continua; a próxima tentativa refaz o pedido e desenha a tela.
-    expect(render(Screen)).toBe('<i>reserva</i>')
+    // Depois da falha a tela continua vazia; a próxima tentativa refaz o pedido e desenha a tela.
+    expect(render(Screen)).toBe('')
     await preload()
     expect(load).toHaveBeenCalledTimes(2)
     expect(render(Screen)).toBe('<p>x</p>')
