@@ -8,6 +8,7 @@ import {
   fasesDoPlano,
   formatarRelatorio,
   gitInesperado,
+  linhasDeFalha,
   mesmaArvore,
   montarRelatorio,
   parseArgs,
@@ -89,6 +90,15 @@ describe('relatório', () => {
     expect(texto).toMatch(/OK\s+typecheck\s+1234 ms/)
     expect(texto).toMatch(/FALHA\s+e2e\s+7 ms/)
     expect(formatarRelatorio({ ...rel, ok: true })).toContain('Validação: OK')
+  })
+
+  it('linhasDeFalha acha as falhas longe do fim, sem repetir as que o trecho final já mostra', () => {
+    const passou = Array.from({ length: 30 }, (_, i) => `OK    c${i}`)
+    const log = ['FALHA longe: não chegou a: x', ' FAIL  tests/a.test.ts > caso', ...passou, 'FALHA perto: y', 'e2e: 2 falha(s) de 33'].join('\n')
+    expect(linhasDeFalha(log, 15)).toBe('FALHA longe: não chegou a: x\n FAIL  tests/a.test.ts > caso')
+    expect(linhasDeFalha(passou.join('\n'), 15)).toBe('')
+    const muitas = Array.from({ length: 200 }, (_, i) => `FALHA c${i}: z`).join('\n')
+    expect(linhasDeFalha(muitas, 15).split('\n')).toHaveLength(50)
   })
 
   it('ultimasLinhas guarda só o fim e ignora linhas vazias', () => {

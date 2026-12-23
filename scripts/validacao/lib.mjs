@@ -66,6 +66,15 @@ export function ultimasLinhas(texto, n = 15) {
   return texto.split(/\r?\n/).filter((l) => l.trim() !== '').slice(-n).join('\n')
 }
 
+/**
+ * Linhas de falha (cenário do e2e, teste do vitest) que ficam acima das `n` últimas, com teto. Sem elas, o log do CI
+ * diz que um cenário falhou e não diz qual: o nome só estaria no artefato.
+ */
+export function linhasDeFalha(texto, n = 15, teto = 50) {
+  const linhas = texto.split(/\r?\n/).filter((l) => l.trim() !== '')
+  return linhas.slice(0, -n).filter((l) => /^\s*(FALHA|FAIL)\s/.test(l)).slice(0, teto).join('\n')
+}
+
 function git(args, cwd) {
   return execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim()
 }
