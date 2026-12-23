@@ -18,7 +18,7 @@ import { clampGraphWidth, GRAPH_MIN_WIDTH, parseGraphWidth, resolveGraphWidth } 
 import { git } from '../git'
 import { dateFormatKey, formatGridDateTime, getCurrentLocale, t, type MessageKey } from '../i18n'
 import { graphFor, laneColor, matchesCommit, refName, type GraphRow } from '../graph'
-import { groupRefs } from '../refBadges'
+import { groupRefs, limitRefs } from '../refBadges'
 import { useDrop } from '../useDrop'
 import { FileEntries } from './FileList'
 import { FileViewOptions } from './ViewOptions'
@@ -944,9 +944,14 @@ function CommitFiles({
 }
 
 function RefBadges({ refs, color, branchByName, handlers }: { refs: string[]; color: number; branchByName: ReadonlyMap<string, BranchInfo>; handlers: React.RefObject<RowHandlers> }) {
+  // Teto de etiquetas por linha: sem ele, um commit com 200 refs monta 200 nós que o `overflow: hidden` esconde.
+  const { visible, hidden, names } = limitRefs(groupRefs(refs, branchByName))
+  // A dica do `+N` lista os nomes escondidos; a última linha diz quantos faltam além deles.
+  const faltam = hidden - names.length
+  const dica = faltam > 0 ? `${names.join('\n')}\n${t('history.badge.more', { count: faltam })}` : names.join('\n')
   return (
     <>
-      {groupRefs(refs, branchByName).map(({ ref, remotes }) => {
+      {visible.map(({ ref, remotes }) => {
         if (ref === 'HEAD') return <span key={ref} className="ref ref-head">HEAD</span>
         if (ref.startsWith('tag: ')) return <span key={ref} className="ref ref-tag">⌂ {ref.slice(5)}</span>
         // A branch atual vem com o prefixo `HEAD -> `; a ref do grupo é a da local, então o nome sai dela.
@@ -963,6 +968,12 @@ function RefBadges({ refs, color, branchByName, handlers }: { refs: string[]; co
           </span>
         )
       })}
+      {/* Sem manipulador próprio: o botão direito sobe para a linha e abre o menu do commit, que tem as branches escondidas. */}
+      {hidden > 0 && (
+        <span className="ref ref-more" title={dica}>
+          +{hidden}
+        </span>
+      )}
     </>
   )
 }

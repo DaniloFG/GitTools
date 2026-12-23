@@ -66,3 +66,52 @@ export function groupRefs(refs: readonly string[], branches: ReadonlyMap<string,
   }
   return saida
 }
+
+/** Etiquetas visíveis por linha do histórico; um grupo (local com remotas) conta como uma. */
+export const MAX_ITEMS = 3
+/** Segmentos remotos mostrados por grupo; os demais viram contagem no `+N`. */
+export const MAX_REMOTES = 2
+/** Nomes listados na dica do `+N`; além deles, a dica diz só quantos faltam. */
+export const MAX_NAMES = 20
+
+/** HEAD destacado ou a branch atual: nunca some da linha, mesmo com o teto cheio. */
+const fixo = (ref: string) => ref === 'HEAD' || ref.startsWith('HEAD -> ')
+
+/**
+ * Corta a linha no teto de etiquetas. Os fixos entram sempre e ocupam vagas; as que sobram vão aos primeiros
+ * itens, na ordem. Grupo com mais de MAX_REMOTES remotas fica com as primeiras e as outras são escondidas.
+ * `hidden` conta refs (não itens), e `names` são os nomes escondidos para a dica. Linear, sem mutar a entrada.
+ */
+export function limitRefs(items: readonly RefItem[]): { visible: RefItem[]; hidden: number; names: string[] } {
+  let vagas = MAX_ITEMS
+  for (const item of items) if (fixo(item.ref)) vagas--
+  const visible: RefItem[] = []
+  const names: string[] = []
+  let hidden = 0
+  // O nome só entra na dica até o teto; o que sobra vira a linha "e mais N" no desenho.
+  const esconde = (nome: string) => {
+    hidden++
+    if (names.length < MAX_NAMES) names.push(nome)
+  }
+  for (const item of items) {
+    const remotes = item.remotes ?? []
+    let mostra = fixo(item.ref)
+    if (!mostra && vagas > 0) {
+      vagas--
+      mostra = true
+    }
+    if (!mostra) {
+      // Tag sai como na etiqueta (`⌂ v1`); remota, com o nome completo (`origin/main`).
+      esconde(item.ref.startsWith('tag: ') ? `⌂ ${item.ref.slice(5)}` : item.ref)
+      for (const s of remotes) esconde(s.name)
+      continue
+    }
+    if (remotes.length <= MAX_REMOTES) {
+      visible.push(item)
+      continue
+    }
+    visible.push({ ref: item.ref, remotes: remotes.slice(0, MAX_REMOTES) })
+    for (const s of remotes.slice(MAX_REMOTES)) esconde(s.name)
+  }
+  return { visible, hidden, names }
+}

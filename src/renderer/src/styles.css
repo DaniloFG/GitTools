@@ -811,6 +811,11 @@ body.resizing * {
   color: var(--danger);
   border-color: var(--danger);
 }
+/* Contagem das etiquetas escondidas (`+N`): a dica lista os nomes. */
+.ref-more {
+  color: var(--text-muted);
+  cursor: default;
+}
 /* Local e remotas do mesmo commit num rótulo só: cada segmento perde os cantos das divisas internas. Lógico (RTL). */
 .ref-group {
   display: inline-flex;
