@@ -1,6 +1,6 @@
 // #285: clicar numa tela do topo (até na já aberta) não refaz o layout. O painel fechado continua fechado, também
 // depois de recarregar, e cada tela volta à aba escolhida nela, mesmo num grupo que mistura painéis de várias telas.
-// Só uma ação que aponta um painel (clicar num arquivo) o traz de volta. Só leitura.
+// Só uma ação que aponta um painel (clicar num arquivo, o atalho de pesquisa) o traz de volta. Só leitura.
 
 const CHAVE = 'gittools.layout.dock'
 const ASSUNTO = 'Cart: discount codes'
@@ -76,6 +76,16 @@ export default {
       await ausente('changes.diff', 'depois de o clique num arquivo trazer só o Commit diff')
       await files()
       await aFrente('files.editor', 'voltar a Files')
+
+      // O atalho de pesquisa aponta o painel History: com ele fechado, a marca da tela passa a ser a Descrição.
+      await history()
+      await fechar('history')
+      await changes()
+      await page.keyboard.press('Control+f')
+      await expect.pagina(() => document.activeElement?.id === 'history-search', undefined, 'o campo de pesquisa do histórico com o foco')
+      await expect.visivel(aba('history'), 1)
+      await changes()
+      await ausente('changes.diff', 'depois do atalho de pesquisa')
     } finally {
       // O arranjo é do navegador e o app é o mesmo para todos os cenários. Falha na limpeza não esconde a do cenário.
       await apagarDock().catch(() => undefined)
