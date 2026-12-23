@@ -933,8 +933,6 @@ function RepoView({ repo, several, workspace, settings, onSummary, notify, appMo
   /** Quais painéis existem agora (ex.: Conflitos só com conflitos; Staged só na visão de listas separadas). */
   const conflicts = data?.status.conflicted.length ?? 0
   const available = useCallback((view: ViewId) => viewAvailable(view, { changesMode, conflicts }), [changesMode, conflicts])
-  const availableRef = useRef(available)
-  availableRef.current = available
 
   // Partida: com conflito já na primeira leitura do repositório, a tela Conflitos abre uma vez por repositório e
   // sessão. O repositório entra no conjunto na primeira leitura de qualquer jeito: conflito que surge depois (um
@@ -959,13 +957,13 @@ function RepoView({ repo, several, workspace, settings, onSummary, notify, appMo
   }, [conflictsRequest, setConflictsScreen])
 
   /**
-   * Troca para um menu do topo: traz os painéis dele. Os de outras telas não entram junto (só os fixados ali).
-   * Quem quer ir a outra tela chama isto, em vez de trazer painéis alheios.
+   * Troca para um menu do topo, sem mexer no arranjo: painéis escondidos continuam escondidos. `reveal` são os
+   * painéis para os quais a ação aponta (ex.: o diff do arquivo clicado): só eles voltam e passam à frente.
    */
-  const setView = useCallback((view: View) => {
+  const setView = useCallback((view: View, ...reveal: ViewId[]) => {
     setDashboardsOpen(false)
     setConflictsOpen(false)
-    openScreen(view, (v) => availableRef.current(v))
+    openScreen(view, ...reveal)
   }, [])
 
   // Tour: abre a tela de um passo pelo mesmo caminho do clique na aba e, ao sair, devolve a tela e o Dashboards ao
@@ -1204,7 +1202,7 @@ function RepoView({ repo, several, workspace, settings, onSummary, notify, appMo
             else {
               toast('warning', result.message)
               // Parada seguinte de um cherry-pick/rebase em sequência: quem resolve na tela Conflitos continua nela.
-              if (!(conflictsOpenRef.current && result.conflicts.length > 0)) setView('changes')
+              if (!(conflictsOpenRef.current && result.conflicts.length > 0)) setView('changes', 'changes.conflicts')
             }
           } else if (typeof result === 'string' && result) toast('info', result)
           return result
@@ -1268,13 +1266,13 @@ function RepoView({ repo, several, workspace, settings, onSummary, notify, appMo
       openStudio: (request) => setStudio(request),
       selectCommit: (sha) => {
         setWipFocus(null)
-        setView('history')
+        setView('history', 'history')
         setSelected([sha])
       },
       showCommit: (sha) => {
-        // Mostrar um commit é ir ao Histórico (os painéis do commit vêm com a tela).
+        // Mostrar um commit é ir ao Histórico: a lista volta, e os painéis do commit ficam como o usuário os deixou.
         setWipFocus(null)
-        setView('history')
+        setView('history', 'history')
         setSelected([sha])
       },
       setDashboards,
@@ -1289,11 +1287,12 @@ function RepoView({ repo, several, workspace, settings, onSummary, notify, appMo
       },
       openCompare: (request) => {
         setCompare(request)
-        setView('compare')
+        setView('compare', 'compare.setup', 'compare.files')
       },
-      openFileView: (path) => {
+      openFileView: (path, destino) => {
         setFilePath(path)
-        setView('files')
+        if (destino === 'editor') setView('files', 'files.editor')
+        else setView('files', 'files.history', 'files.blame')
       },
       openRebase: (sha) => setRebaseFrom(sha),
       openInEditor: (path = '.') => {
@@ -1359,7 +1358,7 @@ function RepoView({ repo, several, workspace, settings, onSummary, notify, appMo
     (s: HistoryScope, options?: { reveal?: boolean }) => {
       setScope(s)
       // Na tela de branches a lista só filtra o histórico: não troca de tela.
-      if (options?.reveal !== false && readScreen() !== 'branches') setView('history')
+      if (options?.reveal !== false && readScreen() !== 'branches') setView('history', 'history')
     },
     [setView]
   )
@@ -1368,23 +1367,23 @@ function RepoView({ repo, several, workspace, settings, onSummary, notify, appMo
     setSelected(shas)
   }, [])
 
-  /** Abre o diff de um arquivo no painel do diff do commit, trazendo os painéis do commit se estiverem escondidos. */
+  /** Abre o diff de um arquivo no painel do diff do commit, trazendo esse painel se estiver escondido. */
   const openFileInDetails = useCallback(
     (sha: string, path: string) => {
       setWipFocus(null)
       setSelected([sha])
       setFileFocus((prev) => ({ sha, path, n: (prev?.n ?? 0) + 1 }))
-      setView('history')
+      setView('history', 'commit.diff')
     },
     [setView]
   )
 
-  /** Abre o diff de um arquivo não commitado no painel do diff, trazendo os painéis do commit se estiverem escondidos. */
+  /** Abre o diff de um arquivo não commitado no painel do diff, trazendo esse painel se estiver escondido (sem arquivo, não há diff a trazer). */
   const openWipFileInDetails = useCallback(
     (path: string) => {
       setSelected([])
       setWipFocus((prev) => ({ path, n: (prev?.n ?? 0) + 1 }))
-      setView('history')
+      setView('history', ...(path ? ['commit.diff' as const] : []))
     },
     [setView]
   )

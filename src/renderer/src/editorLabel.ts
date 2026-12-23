@@ -26,7 +26,7 @@ export function editorLabelKey(kind: EditorKind): MessageKey {
 export function openEditorItem(
   kind: EditorKind,
   path: string,
-  actions: { openFileView(path: string): void; openInEditor(path: string): void }
+  actions: { openFileView(path: string, destino?: 'editor'): void; openInEditor(path: string): void }
 ): () => void {
-  return kind === 'gittools' ? () => actions.openFileView(path) : () => actions.openInEditor(path)
+  return kind === 'gittools' ? () => actions.openFileView(path, 'editor') : () => actions.openInEditor(path)
 }

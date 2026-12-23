@@ -107,7 +107,7 @@ export interface AppActions {
   setDashboards(open: boolean): void
   /** Abre ou fecha a tela Conflitos (ocupa o lugar dos painéis, como os Dashboards). */
   setConflictsScreen(open: boolean): void
-  /** Traz à frente os painéis da tela, onde quer que estejam (mostrando os que estavam escondidos). */
+  /** Troca para a tela. Não mexe no arranjo: os painéis escondidos continuam escondidos. */
   setView(view: View): void
   /** Abre o diff de um arquivo numa janela própria do sistema. */
   openDiffWindow(request: DiffWindowRequest): void
@@ -116,8 +116,8 @@ export interface AppActions {
   /** Abre o editor de conflitos lado a lado para um arquivo. */
   openConflict(path: string): void
   openCompare(request: CompareRequest): void
-  /** Abre blame e histórico de um arquivo. */
-  openFileView(path: string): void
+  /** Abre blame e histórico de um arquivo na tela Files; com `destino` "editor", o editor embutido. */
+  openFileView(path: string, destino?: 'editor'): void
   /** Abre o rebase interativo a partir de um commit (inclusive). */
   openRebase(sha: string): void
   /** Abre um arquivo (ou o repositório inteiro, sem caminho) no editor escolhido nas configurações. */
