@@ -1193,44 +1193,71 @@ export class GitRepository implements RepoApi {
   }
 
   /**
-   * Antes de um merge: o que o remoto mexeu não pode cair em cima de um arquivo fora do índice, porque o merge
-   * sobrescreve um ignorado sem avisar. O que está rastreado o próprio git protege. Custa 1 processo no caso comum
-   * e até 3 quando há suspeito no disco.
+   * Antes de um merge (e de um avanço rápido no Windows): o que o remoto mexeu não pode cair em cima de um arquivo
+   * fora do índice, porque o merge sobrescreve um ignorado sem avisar. O que está rastreado o próprio git protege.
+   * Custa 1 processo no caso comum e até 4 quando há suspeito no disco.
    */
   private async assertNothingOverwritten(target: string): Promise<void> {
     const { stdout } = await this.git(['diff', '-z', '--name-only', '--no-renames', '--diff-filter=A', 'HEAD', target, '--'])
-    const suspects = await this.entriesOnDisk(stdout.split('\0').filter(Boolean))
-    if (suspects.length === 0) return
+    const { found, links } = await this.entriesOnDisk(stdout.split('\0').filter(Boolean))
+    if (found.length === 0) return
     // Sem opção de exclusão, `--others` lista os não rastreados e os ignorados. `icase`: onde o disco não diferencia
     // maiúsculas, o `Segredo.env` ignorado é o arquivo que o `segredo.env` do remoto sobrescreveria.
     const untracked = splitNul(
       await this.gitInBatches(
         ['--no-literal-pathspecs', 'ls-files', '-z', '--others', '--'],
-        suspects.map((path) => `:(icase,literal)${path}`)
+        found.map((path) => `:(icase,literal)${path}`)
       )
     )
-    if (untracked.length === 0) return
+    const loose = await this.looseLinks(links, untracked)
+    if (untracked.length === 0 && loose.length === 0) return
     // Só conta o que o remoto mexeu desde a base: o que a local deixou de rastrear e o remoto não tocou fica como está.
     const remoteChanges = await this.gitInBatches(
       ['--literal-pathspecs', 'diff', '-z', '--name-only', '--no-renames', `HEAD...${target}`, '--'],
-      suspects
+      found
     )
     const changed = new Set(splitNul(remoteChanges).flatMap(withParents))
-    const counting = new Set(suspects.filter((path) => changed.has(path)).map((path) => path.toLowerCase()))
-    const blocked = untracked.filter((file) => withParents(file.toLowerCase()).some((path) => counting.has(path)))
-    if (blocked.length > 0) throw overwriteRefusal(blocked.sort())
+    const counting = new Set(found.filter((path) => changed.has(path)).map((path) => path.toLowerCase()))
+    const blocked = [
+      ...untracked.filter((file) => withParents(file.toLowerCase()).some((path) => counting.has(path))),
+      ...loose.filter((link) => counting.has(link.toLowerCase()))
+    ]
+    if (blocked.length > 0) throw overwriteRefusal([...new Set(blocked)].sort())
+  }
+
+  /**
+   * Links do disco que não estão na lista de não rastreados e que o índice não cobre (nem o próprio link, nem um
+   * arquivo rastreado dentro dele). Um link rastreado o git troca sem atravessá-lo. Uma junção no lugar de pasta com
+   * arquivos rastreados é pasta comum para o git do Windows; recusá-la travaria quem moveu a pasta para outro disco.
+   * Um processo, e só se sobrar algum link para perguntar ao índice.
+   */
+  private async looseLinks(links: readonly string[], untracked: readonly string[]): Promise<string[]> {
+    const listed = new Set(untracked.map((path) => path.toLowerCase()))
+    const candidates = links.filter((link) => !listed.has(link.toLowerCase()))
+    if (candidates.length === 0) return []
+    const tracked = splitNul(
+      await this.gitInBatches(
+        ['--no-literal-pathspecs', 'ls-files', '-z', '--'],
+        candidates.map((path) => `:(icase,literal)${path}`)
+      )
+    )
+    const covered = new Set(tracked.flatMap((file) => withParents(file.toLowerCase())))
+    return candidates.filter((link) => !covered.has(link.toLowerCase()))
   }
 
   /**
    * O que no disco está no lugar de cada caminho novo: a primeira pasta-mãe que não é pasta de verdade (arquivo ou
    * link) ou, se não houver, o próprio caminho quando existe. Não depende de ENOTDIR (o Windows responde ENOENT).
-   * Cada pasta é conferida uma vez; o custo cresce com os arquivos novos, não com o repositório. Erro de disco
-   * recusa.
+   * `links` são os de `found` que são link (símbolico ou junção). Cada pasta é conferida uma vez; o custo cresce
+   * com os arquivos novos, não com o repositório. Erro de disco recusa.
    */
-  private async entriesOnDisk(paths: readonly string[]): Promise<string[]> {
-    const look = async (path: string): Promise<'absent' | 'folder' | 'other'> => {
+  private async entriesOnDisk(paths: readonly string[]): Promise<{ found: string[]; links: string[] }> {
+    const look = async (path: string): Promise<'absent' | 'link' | 'folder' | 'other'> => {
       try {
-        return (await lstat(resolveInside(this.root, path))).isDirectory() ? 'folder' : 'other'
+        const stats = await lstat(resolveInside(this.root, path))
+        // A junção do Windows aparece como link para o lstat; o teste de link vem antes do de pasta por isso.
+        if (stats.isSymbolicLink()) return 'link'
+        return stats.isDirectory() ? 'folder' : 'other'
       } catch (error) {
         const { code } = error as NodeJS.ErrnoException
         if (code === 'ENOENT' || code === 'ENOTDIR') return 'absent'
@@ -1239,17 +1266,24 @@ export class GitRepository implements RepoApi {
     }
     const folders = new Map<string, ReturnType<typeof look>>()
     const found = new Set<string>()
+    const links = new Set<string>()
+    const note = (path: string, kind: 'link' | 'folder' | 'other') => {
+      found.add(path)
+      if (kind === 'link') links.add(path)
+    }
     await mapLimit(paths, DISK_CHECKS_AT_ONCE, async (path) => {
       for (const dir of withParents(path).slice(0, -1)) {
         let seen = folders.get(dir)
         if (!seen) folders.set(dir, (seen = look(dir)))
         const kind = await seen
-        if (kind === 'other') found.add(dir)
+        // Link numa pasta-mãe se comporta como arquivo: o caminho novo não entra por ele.
+        if (kind === 'other' || kind === 'link') note(dir, kind)
         if (kind !== 'folder') return
       }
-      if ((await look(path)) !== 'absent') found.add(path)
+      const kind = await look(path)
+      if (kind !== 'absent') note(path, kind)
     })
-    return [...found].sort()
+    return { found: [...found].sort(), links: [...links].sort() }
   }
 
   private async ensureOnBranch(target: string): Promise<void> {
