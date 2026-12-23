@@ -1,4 +1,5 @@
 import type { BranchInfo, CommitInfo, DiffSource, LineKey, PushForce } from '../../shared/types'
+import { planCheckout, planFromCounts } from './checkoutPlan'
 import type { MenuItem } from './components/ContextMenu'
 import { currentBranch, useAppActions, useRepoData } from './context'
 import type { DragPayload } from './dnd'
@@ -27,8 +28,43 @@ export function useActions() {
     if (message !== null) await run(t('busy.stash'), () => git.stash(message))
   }
 
+  /**
+   * Ponto único do checkout. Numa branch remota que já tem local atrás ou divergente, pergunta antes se atualiza;
+   * a leitura e a pergunta ficam fora do `run`, para o app não parecer ocupado enquanto a pessoa decide.
+   */
   async function checkout(ref: string) {
-    await run(t('busy.checkout', { ref }), () => git.checkout(ref))
+    let plan = planCheckout(data.branches, ref)
+    if (plan.kind === 'count') {
+      const counts = await git.aheadBehind(plan.from, plan.to).catch((error) => {
+        toast('error', errorMessage(error))
+        return null
+      })
+      if (!counts) return
+      plan = planFromCounts(plan, counts)
+    }
+    if (plan.kind === 'ask') {
+      const { local, current, mode, ahead, behind } = plan
+      const choice = await choose({
+        title: `${ref} → ${local}`,
+        message: t('actions.switchBranch.distance', { local, ref, ahead, behind }),
+        options: current
+          ? [{ id: 'update', label: t('actions.switchBranch.pull') }]
+          : [
+              { id: 'update', label: t('actions.switchBranch.switchPull') },
+              { id: 'switch', label: t('actions.switchBranch.switchOnly') }
+            ]
+      })
+      if (!choice) return
+      if (choice.id === 'update') await run(t('busy.pull'), () => git.checkoutAndUpdate(ref, mode))
+      else await run(t('busy.checkout', { ref: local }), () => git.checkout(local))
+      return
+    }
+    const target = plan.kind === 'checkout' ? plan.target : plan.local
+    const notice = plan.kind === 'ahead' ? t('actions.switchBranch.ahead', { local: target, ref, count: plan.ahead }) : undefined
+    await run(t('busy.checkout', { ref: target }), async () => {
+      await git.checkout(target)
+      return notice
+    })
   }
 
   async function createBranch(startPoint?: string) {

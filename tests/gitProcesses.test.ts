@@ -248,3 +248,82 @@ describe('Backend: processos git na abertura', () => {
     expect(rootDiff.result).toHaveLength(1)
   })
 })
+
+/**
+ * Remoto bare "origin" com `main` e as remotas pedidas, todas um commit à frente de `main`. A local `x` começa
+ * um commit atrás de `origin/x`, sem upstream; `novo` não tem local.
+ */
+async function withRemoteBranches() {
+  const t = await createRepo()
+  const bare = mkdtempSync(join(tmpdir(), 'gittools-proc-bare-'))
+  dirs.push(bare)
+  await runGit(bare, ['init', '-q', '--bare', '-b', 'main'])
+  await t.commit('base', { 'a.txt': 'a\n' })
+  await t.repo.addRemote('origin', bare)
+  await t.git('branch', 'x')
+  await t.git('checkout', '-q', '-b', 'frente')
+  await t.commit('do remoto', { 'r.txt': 'r\n' })
+  await t.git('push', '-q', 'origin', 'main', 'frente:x', 'frente:novo')
+  await t.git('fetch', '-q', 'origin')
+  await t.git('checkout', '-q', 'main')
+  // Como no app, em que a leitura da tela já descobriu os caminhos da operação em andamento.
+  await t.repo.operationState()
+  return t
+}
+
+/** Commit só na local `x`, para divergir de `origin/x`. */
+async function diverge(t: Awaited<ReturnType<typeof withRemoteBranches>>) {
+  await t.git('checkout', '-q', 'x')
+  await t.commit('local', { 'l.txt': 'l\n' })
+  await t.git('checkout', '-q', 'main')
+}
+
+const commands = (processes: string[][]) => processes.map((args) => args[0])
+
+describe('GitRepository: processos git do checkout de branch remota', () => {
+  it('checkout de local: 2; de remota sem local: 4', async () => {
+    const t = await withRemoteBranches()
+    expect((await countGit(() => t.repo.checkout('x'))).processes).toHaveLength(2)
+    expect((await countGit(() => t.repo.checkout('origin/novo'))).processes).toHaveLength(4)
+  })
+
+  it('contar o que falta (local sem o upstream clicado): 1; "Só trocar" continua em 2', async () => {
+    const t = await withRemoteBranches()
+    const counted = await countGit(() => t.repo.aheadBehind('refs/heads/x', 'refs/remotes/origin/x'))
+    expect(commands(counted.processes)).toEqual(['rev-list'])
+    expect((await countGit(() => t.repo.checkout('x'))).processes).toHaveLength(2)
+  })
+
+  it.each([
+    { on: 'main', mode: 'ff' as const, expected: ['symbolic-ref', 'fetch', 'checkout', 'merge'] },
+    { on: 'x', mode: 'ff' as const, expected: ['symbolic-ref', 'fetch', 'merge'] },
+    { on: 'main', mode: 'merge' as const, expected: ['symbolic-ref', 'fetch', 'checkout', 'diff', 'merge'] },
+    { on: 'x', mode: 'merge' as const, expected: ['symbolic-ref', 'fetch', 'diff', 'merge'] }
+  ])('atualizar ($mode) estando em $on', async ({ on, mode, expected }) => {
+    const t = await withRemoteBranches()
+    if (mode === 'merge') await diverge(t)
+    await t.git('checkout', '-q', on)
+    const { result, processes } = await countGit(() => t.repo.checkoutAndUpdate('origin/x', mode))
+    expect(result.ok).toBe(true)
+    expect(commands(processes)).toEqual(expected)
+  })
+
+  it('HEAD destacado soma 1', async () => {
+    const t = await withRemoteBranches()
+    await t.git('checkout', '-q', '--detach')
+    const { processes } = await countGit(() => t.repo.checkoutAndUpdate('origin/x', 'ff'))
+    expect(commands(processes)).toEqual(['symbolic-ref', 'rev-parse', 'fetch', 'checkout', 'merge'])
+  })
+
+  it.each([
+    // Recusado pela conferência de disco: o merge nem roda.
+    { why: 'arquivo no disco', mode: 'merge' as const, expected: ['symbolic-ref', 'fetch', 'checkout', 'diff', 'checkout'] },
+    { why: 'recusa do git no avanço rápido', mode: 'ff' as const, expected: ['symbolic-ref', 'fetch', 'checkout', 'merge', 'checkout'] }
+  ])('recusa com volta soma só a volta, sem status: $why', async ({ mode, expected }) => {
+    const t = await withRemoteBranches()
+    if (mode === 'merge') await diverge(t)
+    t.write('r.txt', 'meu\n')
+    const { processes } = await countGit(() => expect(t.repo.checkoutAndUpdate('origin/x', mode)).rejects.toThrow('r.txt'))
+    expect(commands(processes)).toEqual(expected)
+  })
+})

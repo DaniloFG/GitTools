@@ -1170,16 +1170,37 @@ export class GitRepository implements RepoApi {
       if (parts[i] === 'D') deleted.add(parts[i + 1])
       else added.push(parts[i + 1])
     }
+    // O `lstat` de um caminho atravessa link: um link ignorado no lugar de uma pasta nova pareceria livre, e o
+    // merge o trocaria pela pasta. Cada pasta é conferida uma vez.
+    const links = new Map<string, Promise<boolean>>()
+    const isLink = (dir: string): Promise<boolean> => {
+      let found = links.get(dir)
+      if (!found) {
+        found = lstat(resolveInside(this.root, dir)).then(
+          (stat) => stat.isSymbolicLink(),
+          () => false
+        )
+        links.set(dir, found)
+      }
+      return found
+    }
     const blocked: string[] = []
     await mapLimit(added, DISK_CHECKS_AT_ONCE, async (path) => {
+      const names = path.split('/')
+      const above = names.slice(1).map((_, i) => names.slice(0, i + 1).join('/'))
+      for (const dir of above) {
+        if (!(await isLink(dir))) continue
+        // Link rastreado que o remoto troca por pasta está livre; qualquer outro seria perdido.
+        if (!deleted.has(dir)) blocked.push(path)
+        return
+      }
       try {
         await lstat(resolveInside(this.root, path))
       } catch (error) {
         const code = (error as NodeJS.ErrnoException).code
         if (code === 'ENOENT') return
         // Um ancestral é arquivo: livre só se for o arquivo rastreado que o remoto trocou por pasta.
-        const names = path.split('/')
-        if (code === 'ENOTDIR' && names.some((_, i) => i > 0 && deleted.has(names.slice(0, i).join('/')))) return
+        if (code === 'ENOTDIR' && above.some((dir) => deleted.has(dir))) return
       }
       blocked.push(path)
     })

@@ -19,6 +19,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Compare: "Apply whole file" in the menu.
 - The History graph column can be resized by dragging its header border; double-click it to return to automatic width.
 - Commit box: when amending the last commit, "Set author date" and "Set author" rewrite the commit with the date or author you choose.
+- Checking out a remote branch whose local branch is behind or has diverged asks whether to update it (pull) or only switch.
 
 ### Changed
 

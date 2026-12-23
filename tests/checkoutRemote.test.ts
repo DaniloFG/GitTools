@@ -1,0 +1,416 @@
+import { lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { dirname, join } from 'node:path'
+import { afterEach, describe, expect, it } from 'vitest'
+import { onGitCommand, runGit } from '../src/core/exec'
+import { createRepo, linkOrSkip, lines } from './helpers'
+
+const dirs: string[] = []
+afterEach(() => {
+  while (dirs.length) rmSync(dirs.pop()!, { recursive: true, force: true })
+})
+
+function tempDir(): string {
+  const dir = mkdtempSync(join(tmpdir(), 'gittools-checkout-'))
+  dirs.push(dir)
+  return dir
+}
+
+/** Arquivos da pasta de trabalho (inclusive ignorados e não rastreados) com o conteúdo. */
+function workingFiles(dir: string, prefix = ''): Record<string, string> {
+  const found: Record<string, string> = {}
+  for (const entry of readdirSync(join(dir, prefix), { withFileTypes: true })) {
+    const path = prefix ? `${prefix}/${entry.name}` : entry.name
+    if (entry.name === '.git') continue
+    if (entry.isDirectory()) Object.assign(found, workingFiles(dir, path))
+    else found[path] = readFileSync(join(dir, path), 'utf8')
+  }
+  return found
+}
+
+/**
+ * Repositório com um remoto bare "origin" que tem `main` e `x`, ambas com local acompanhando, e um clone "servidor"
+ * que publica commits que o repositório só conhece depois de um fetch.
+ */
+async function withRemote(branch = 'x') {
+  const t = await createRepo()
+  const bare = tempDir()
+  await runGit(bare, ['init', '-q', '--bare', '-b', 'main'])
+  await t.commit('base', { 'a.txt': 'a\n', 'b.txt': lines('um', 'dois', 'três') })
+  await t.repo.addRemote('origin', bare)
+  await t.git('branch', branch)
+  await t.git('push', '-q', '-u', 'origin', 'main', branch)
+
+  const server = tempDir()
+  const serverGit = async (...args: string[]) => (await runGit(server, args)).stdout.trim()
+  await serverGit('clone', '-q', bare, '.')
+  await serverGit('config', 'user.name', 'Server')
+  await serverGit('config', 'user.email', 'server@example.com')
+  await serverGit('config', 'commit.gpgsign', 'false')
+  await serverGit('config', 'core.autocrlf', 'false')
+  const publish = async (files: Record<string, string>, remove: string[] = [], target = branch) => {
+    await serverGit('checkout', '-q', target)
+    for (const path of remove) rmSync(join(server, path))
+    for (const [path, content] of Object.entries(files)) {
+      mkdirSync(dirname(join(server, path)), { recursive: true })
+      writeFileSync(join(server, path), content)
+    }
+    await serverGit('add', '-A', '-f')
+    await serverGit('commit', '-q', '-m', 'servidor')
+    await serverGit('push', '-q', 'origin', target)
+    return serverGit('rev-parse', 'HEAD')
+  }
+
+  const rev = async (ref: string) => (await t.git('rev-parse', ref)).trim()
+  const current = async () => (await t.git('branch', '--show-current')).trim()
+  /** Commit só na local `branch`, sem sair de onde está. */
+  const commitLocal = async (files: Record<string, string>) => {
+    const before = await current()
+    await t.git('checkout', '-q', branch)
+    const sha = await t.commit('local', files)
+    await t.git('checkout', '-q', before)
+    return sha
+  }
+  const exclude = (pattern: string) => writeFileSync(join(t.dir, '.git', 'info', 'exclude'), `${pattern}\n`)
+  /** Tudo o que uma recusa não pode mudar. */
+  const snapshot = async () => ({
+    head: (await runGit(t.dir, ['symbolic-ref', '-q', 'HEAD'], { okExitCodes: [0, 1] })).stdout.trim(),
+    sha: await rev('HEAD'),
+    locals: await t.git('for-each-ref', '--format=%(refname) %(objectname)', 'refs/heads'),
+    status: await t.git('status', '--porcelain'),
+    stash: await t.git('stash', 'list'),
+    files: workingFiles(t.dir)
+  })
+  return { ...t, bare, server, serverGit, publish, rev, current, commitLocal, exclude, snapshot }
+}
+
+/** Mensagem do erro de uma chamada que tem de falhar. */
+async function messageOf(run: Promise<unknown>): Promise<string> {
+  const error = await run.then(
+    () => null,
+    (e: unknown) => e
+  )
+  expect(error).toBeInstanceOf(Error)
+  return (error as Error).message
+}
+
+const MODES = ['ff', 'merge'] as const
+
+describe('aheadBehind', () => {
+  it('conta os commits de cada lado, mesmo com uma tag de mesmo nome', async () => {
+    const t = await withRemote()
+    await t.commitLocal({ 'local.txt': '1\n' })
+    await t.publish({ 'um.txt': '1\n' })
+    await t.publish({ 'dois.txt': '2\n' })
+    await t.git('fetch', '-q', 'origin')
+    await t.git('tag', 'x', 'main')
+    expect(await t.repo.aheadBehind('refs/heads/x', 'refs/remotes/origin/x')).toEqual({ ahead: 1, behind: 2 })
+    expect(await t.repo.aheadBehind('refs/remotes/origin/x', 'refs/heads/x')).toEqual({ ahead: 2, behind: 1 })
+    expect(await t.repo.aheadBehind('refs/heads/main', 'refs/remotes/origin/main')).toEqual({ ahead: 0, behind: 0 })
+  })
+
+  it('recusa ref que pareça opção', async () => {
+    const t = await withRemote()
+    await expect(t.repo.aheadBehind('--all', 'main')).rejects.toThrow()
+    await expect(t.repo.aheadBehind('main', '-n')).rejects.toThrow()
+  })
+})
+
+describe('checkoutAndUpdate', () => {
+  it('avanço rápido traz até o commit ainda não buscado, sem commit de merge', async () => {
+    const t = await withRemote()
+    await t.publish({ 'um.txt': '1\n' })
+    await t.git('fetch', '-q', 'origin')
+    const tip = await t.publish({ 'dois.txt': '2\n' })
+
+    const result = await t.repo.checkoutAndUpdate('origin/x', 'ff')
+
+    expect(result).toEqual({ ok: true, message: 'Pull concluído.', conflicts: [] })
+    expect(await t.current()).toBe('x')
+    expect(await t.rev('x')).toBe(tip)
+    expect(await t.rev('origin/x')).toBe(tip)
+    expect((await t.git('rev-list', '--merges', 'x')).trim()).toBe('')
+  })
+
+  it('já na branch: atualiza sem checkout', async () => {
+    const t = await withRemote()
+    await t.git('checkout', '-q', 'x')
+    const tip = await t.publish({ 'um.txt': '1\n' })
+    await t.repo.checkoutAndUpdate('origin/x', 'ff')
+    expect(await t.rev('x')).toBe(tip)
+  })
+
+  it('divergente sem conflito: merge com os dois pais', async () => {
+    const t = await withRemote()
+    const mine = await t.commitLocal({ 'local.txt': 'l\n' })
+    const theirs = await t.publish({ 'remoto.txt': 'r\n' })
+
+    const result = await t.repo.checkoutAndUpdate('origin/x', 'merge')
+
+    expect(result).toEqual({ ok: true, message: 'Merge de origin/x concluído.', conflicts: [] })
+    expect((await t.git('rev-list', '--parents', '-n1', 'x')).trim().split(' ').slice(1)).toEqual([mine, theirs])
+  })
+
+  it('divergente com conflito de conteúdo: fica na branch, com os conflitos para resolver', async () => {
+    const t = await withRemote()
+    await t.commitLocal({ 'a.txt': 'local\n' })
+    await t.publish({ 'a.txt': 'remoto\n' })
+
+    const result = await t.repo.checkoutAndUpdate('origin/x', 'merge')
+
+    expect(result.ok).toBe(false)
+    expect(result.conflicts).toEqual(['a.txt'])
+    expect(await t.current()).toBe('x')
+    expect((await t.repo.operationState()).kind).toBe('merge')
+  })
+
+  it.each(MODES)('suja sem conflito (%s): as alterações seguem', async (mode) => {
+    const t = await withRemote()
+    if (mode === 'merge') await t.commitLocal({ 'local.txt': 'l\n' })
+    await t.publish({ 'um.txt': '1\n' })
+    t.write('a.txt', 'alterado\n')
+    t.write('novo.txt', 'novo\n')
+
+    expect((await t.repo.checkoutAndUpdate('origin/x', mode)).ok).toBe(true)
+
+    expect(await t.current()).toBe('x')
+    expect(workingFiles(t.dir)).toMatchObject({ 'a.txt': 'alterado\n', 'novo.txt': 'novo\n', 'um.txt': '1\n' })
+    expect(await t.git('stash', 'list')).toBe('')
+  })
+
+  it('suja em conflito na troca: aviso com o arquivo, em "Só trocar" e em "Atualizar"', async () => {
+    const t = await withRemote()
+    await t.commitLocal({ 'a.txt': 'da x\n' })
+    await t.publish({ 'um.txt': '1\n' })
+    t.write('a.txt', 'sem commit\n')
+    const before = await t.snapshot()
+
+    for (const run of [() => t.repo.checkout('x'), () => t.repo.checkoutAndUpdate('origin/x', 'merge')]) {
+      const message = await messageOf(run())
+      expect(message).toBe('Estes arquivos seriam sobrescritos. Faça commit, stash ou mova-os antes:\na.txt')
+      expect(await t.snapshot()).toEqual(before)
+    }
+  })
+
+  for (const mode of MODES) {
+    for (const detached of [false, true]) {
+      it(`recusa só na atualização (${mode}, HEAD ${detached ? 'destacado' : 'numa branch'}): volta para onde estava`, async () => {
+        const t = await withRemote()
+        if (mode === 'merge') await t.commitLocal({ 'local.txt': 'l\n' })
+        await t.publish({ 'a.txt': 'do remoto\n' })
+        if (detached) await t.git('checkout', '-q', '--detach')
+        t.write('a.txt', 'sem commit\n')
+        const before = await t.snapshot()
+        expect(before.head).toBe(detached ? '' : 'refs/heads/main')
+
+        const message = await messageOf(t.repo.checkoutAndUpdate('origin/x', mode))
+
+        expect(message).toContain('a.txt')
+        expect(message).toContain('seriam sobrescritos')
+        expect(await t.snapshot()).toEqual(before)
+      })
+    }
+
+    it(`arquivo não rastreado que o remoto traz não é sobrescrito (${mode})`, async () => {
+      const t = await withRemote()
+      if (mode === 'merge') await t.commitLocal({ 'local.txt': 'l\n' })
+      await t.publish({ 'pasta/novo.txt': 'do remoto\n' })
+      t.write('pasta/novo.txt', 'meu\n')
+      const before = await t.snapshot()
+
+      expect(await messageOf(t.repo.checkoutAndUpdate('origin/x', mode))).toContain('pasta/novo.txt')
+      expect(await t.snapshot()).toEqual(before)
+    })
+
+    it(`arquivo ignorado que o remoto traz não é sobrescrito (${mode})`, async () => {
+      const t = await withRemote()
+      if (mode === 'merge') await t.commitLocal({ 'local.txt': 'l\n' })
+      await t.publish({ 'segredo.env': 'do remoto\n' })
+      t.exclude('segredo.env')
+      t.write('segredo.env', 'meu\n')
+      const before = await t.snapshot()
+
+      expect(await messageOf(t.repo.checkoutAndUpdate('origin/x', mode))).toContain('segredo.env')
+      expect(await t.snapshot()).toEqual(before)
+    })
+
+    it(`arquivo ignorado no lugar de uma pasta nova do remoto não se perde (${mode})`, async () => {
+      const t = await withRemote()
+      if (mode === 'merge') await t.commitLocal({ 'local.txt': 'l\n' })
+      await t.publish({ 'cache/item.txt': 'do remoto\n' })
+      t.exclude('cache')
+      t.write('cache', 'meu\n')
+      const before = await t.snapshot()
+
+      await expect(t.repo.checkoutAndUpdate('origin/x', mode)).rejects.toThrow()
+      expect(await t.snapshot()).toEqual(before)
+    })
+
+    it(`link ignorado no lugar de uma pasta nova do remoto não se perde (${mode})`, async (ctx) => {
+      const t = await withRemote()
+      if (mode === 'merge') await t.commitLocal({ 'local.txt': 'l\n' })
+      await t.publish({ 'cache/sub/item.txt': 'do remoto\n' })
+      const outside = tempDir()
+      t.exclude('cache')
+      linkOrSkip(ctx, outside, join(t.dir, 'cache'), 'junction')
+
+      await expect(t.repo.checkoutAndUpdate('origin/x', mode)).rejects.toThrow()
+
+      expect(lstatSync(join(t.dir, 'cache')).isSymbolicLink()).toBe(true)
+      expect(readdirSync(outside)).toEqual([])
+      expect(await t.current()).toBe('main')
+    })
+
+    it(`arquivo rastreado que o remoto trocou por pasta atualiza normalmente (${mode})`, async () => {
+      const t = await withRemote()
+      if (mode === 'merge') await t.commitLocal({ 'local.txt': 'l\n' })
+      await t.publish({ 'a.txt/dentro.txt': 'pasta\n' }, ['a.txt'])
+
+      expect((await t.repo.checkoutAndUpdate('origin/x', mode)).ok).toBe(true)
+      expect(workingFiles(t.dir)['a.txt/dentro.txt']).toBe('pasta\n')
+    })
+  }
+
+  it('avanço rápido pedido numa divergente: aviso e volta', async () => {
+    const t = await withRemote()
+    await t.commitLocal({ 'local.txt': 'l\n' })
+    await t.publish({ 'um.txt': '1\n' })
+    const before = await t.snapshot()
+
+    expect(await messageOf(t.repo.checkoutAndUpdate('origin/x', 'ff'))).toBe('Não dá para avançar rápido: as branches divergiram.')
+    expect(await t.snapshot()).toEqual(before)
+  })
+
+  it('volta que também falha: a mensagem diz em que branch ficou', async () => {
+    const t = await withRemote()
+    await t.commit('só na main', { 'main.txt': 'm\n' })
+    await t.publish({ 'a.txt': 'do remoto\n' })
+    t.write('a.txt', 'sem commit\n')
+    // O hook deixa um não rastreado no lugar de um arquivo da main: o git recusa a volta.
+    writeFileSync(join(t.dir, '.git', 'hooks', 'post-checkout'), '#!/bin/sh\necho intruso > main.txt\n', { mode: 0o755 })
+
+    const message = await messageOf(t.repo.checkoutAndUpdate('origin/x', 'ff'))
+
+    expect(message).toContain('a.txt')
+    expect(message).toContain('Não foi possível voltar: você ficou na branch x.')
+    expect(await t.current()).toBe('x')
+    expect(workingFiles(t.dir)['a.txt']).toBe('sem commit\n')
+  })
+
+  it('mais de 10 arquivos na recusa: cita 10 e conta o resto', async () => {
+    const t = await withRemote()
+    const files = Object.fromEntries(Array.from({ length: 12 }, (_, i) => [`f${String(i).padStart(2, '0')}.txt`, 'remoto\n']))
+    await t.publish(files)
+    for (const path of Object.keys(files)) t.write(path, 'meu\n')
+
+    for (const mode of MODES) {
+      const listed = (await messageOf(t.repo.checkoutAndUpdate('origin/x', mode))).split('\n').slice(1)
+      expect(listed).toEqual([...Object.keys(files).slice(0, 10), 'e outros 2'])
+    }
+  })
+
+  it('local aberta em outro worktree: aviso com o caminho e nada muda', async () => {
+    const t = await withRemote()
+    const other = join(tempDir(), 'árvore de x')
+    await t.git('worktree', 'add', '-q', other, 'x')
+    await t.publish({ 'um.txt': '1\n' })
+    const before = await t.snapshot()
+
+    for (const run of [() => t.repo.checkout('x'), () => t.repo.checkout('origin/x'), () => t.repo.checkoutAndUpdate('origin/x', 'ff')]) {
+      const message = await messageOf(run())
+      expect(message).toMatch(/^A branch já está aberta no worktree .*árvore de x$/)
+      expect(await t.snapshot()).toEqual(before)
+    }
+  })
+
+  it('frase do git antigo para branch aberta em outro worktree também é traduzida', async () => {
+    const t = await withRemote()
+    // O git instalado usa a frase nova; o hook escreve a antiga na saída de erro de um checkout de verdade.
+    const hook = `#!/bin/sh\necho "fatal: 'x' is already checked out at '/tmp/outra'" >&2\nexit 1\n`
+    writeFileSync(join(t.dir, '.git', 'hooks', 'post-checkout'), hook, { mode: 0o755 })
+    expect(await messageOf(t.repo.checkout('x'))).toBe('A branch já está aberta no worktree /tmp/outra')
+  })
+
+  it('operação em andamento: recusa antes do fetch', async () => {
+    const t = await withRemote()
+    await t.commitLocal({ 'a.txt': 'da x\n' })
+    await t.commit('main', { 'a.txt': 'da main\n' })
+    await runGit(t.dir, ['merge', 'x'], { okExitCodes: [1] })
+    await t.publish({ 'um.txt': '1\n' })
+    const tracked = await t.rev('origin/x')
+    const before = await t.snapshot()
+
+    expect(await messageOf(t.repo.checkoutAndUpdate('origin/x', 'merge'))).toBe(
+      'Conclua ou aborte a operação em andamento antes de atualizar.'
+    )
+    expect(await t.snapshot()).toEqual(before)
+    expect(await t.rev('origin/x')).toBe(tracked)
+  })
+
+  it('fetch que falha (branch apagada no servidor ou remoto inacessível) não muda nada', async () => {
+    const t = await withRemote()
+    const before = await t.snapshot()
+    await t.serverGit('push', '-q', 'origin', '--delete', 'x')
+    await expect(t.repo.checkoutAndUpdate('origin/x', 'ff')).rejects.toThrow()
+    expect(await t.snapshot()).toEqual(before)
+
+    await t.git('remote', 'set-url', 'origin', join(t.bare, 'nao-existe'))
+    await expect(t.repo.checkoutAndUpdate('origin/x', 'ff')).rejects.toThrow()
+    expect(await t.snapshot()).toEqual(before)
+  })
+
+  it('ref ou modo inválidos são recusados sem abrir processo', async () => {
+    const t = await withRemote()
+    await t.publish({ 'um.txt': '1\n' })
+    const before = await t.snapshot()
+    const started: string[][] = []
+    const stop = onGitCommand((entry) => {
+      if (entry.exitCode === undefined) started.push(entry.args)
+    })
+    try {
+      const refs = ['', 'origin', 'origin/', '/x', '-origin/x', 'origin/-x', 'origin/x y', 'origin/x\0', 'origin/x:refs/heads/main']
+      for (const bad of [':', '*', '?', '[', '\\', '^', '~']) refs.push(`origin/x${bad}`)
+      for (const ref of refs) {
+        await expect(t.repo.checkoutAndUpdate(ref, 'ff'), ref).rejects.toThrow(/^(Referência|Branch) inválida/)
+      }
+      for (const mode of ['', 'rebase', '--force']) {
+        await expect(t.repo.checkoutAndUpdate('origin/x', mode as 'ff'), mode).rejects.toThrow('Referência inválida')
+      }
+    } finally {
+      stop()
+    }
+    expect(started).toEqual([])
+    expect(await t.snapshot()).toEqual(before)
+  })
+
+  it('HEAD adulterado que aponta para um nome começado por "-" é recusado antes do fetch', async () => {
+    const t = await withRemote()
+    await t.publish({ 'um.txt': '1\n' })
+    const tracked = await t.rev('origin/x')
+    writeFileSync(join(t.dir, '.git', 'HEAD'), 'ref: refs/heads/-f\n')
+
+    await expect(t.repo.checkoutAndUpdate('origin/x', 'ff')).rejects.toThrow('Branch inválida')
+    expect(await t.rev('origin/x')).toBe(tracked)
+  })
+
+  it('nome com barra e remoto que não é origin: atualiza pela remota pedida, sem trocar o upstream', async () => {
+    const t = await withRemote('feature/y')
+    const second = tempDir()
+    await runGit(second, ['init', '-q', '--bare', '-b', 'main'])
+    await t.repo.addRemote('upstream', second)
+    await t.git('push', '-q', 'upstream', 'feature/y')
+    await t.serverGit('remote', 'add', 'upstream', second)
+    await t.serverGit('checkout', '-q', 'feature/y')
+    writeFileSync(join(t.server, 'up.txt'), 'u\n')
+    await t.serverGit('add', '-A')
+    await t.serverGit('commit', '-q', '-m', 'upstream')
+    await t.serverGit('push', '-q', 'upstream', 'feature/y')
+    const tip = await t.serverGit('rev-parse', 'HEAD')
+
+    expect((await t.repo.checkoutAndUpdate('upstream/feature/y', 'ff')).ok).toBe(true)
+
+    expect(await t.current()).toBe('feature/y')
+    expect(await t.rev('HEAD')).toBe(tip)
+    expect((await t.git('rev-parse', '--abbrev-ref', '@{u}')).trim()).toBe('origin/feature/y')
+  })
+})
