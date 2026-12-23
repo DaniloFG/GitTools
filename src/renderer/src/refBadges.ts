@@ -67,8 +67,8 @@ export function groupRefs(refs: readonly string[], branches: ReadonlyMap<string,
   return saida
 }
 
-/** Etiquetas visíveis por linha do histórico; um grupo (local com remotas) conta como uma. */
-export const MAX_ITEMS = 3
+/** Etiquetas visíveis por linha; um grupo (local com remotas) conta como uma. Com 3, o `+N` era cortado (medido na janela 1440). */
+export const MAX_ITEMS = 2
 /** Segmentos remotos mostrados por grupo; os demais viram contagem no `+N`. */
 export const MAX_REMOTES = 2
 /** Nomes listados na dica do `+N`; além deles, a dica diz só quantos faltam. */

@@ -816,6 +816,35 @@ body.resizing * {
   color: var(--text-muted);
   cursor: default;
 }
+/*
+ * Coluna Message estreita: o assunto cede primeiro (até 72 px) e só então as etiquetas encolhem em "…".
+ * Escopado em `.commit-main` para não mudar outras telas. Segmento de grupo precisa de `display: block`:
+ * como item de um contêiner inline-flex, vira flex e reticências não se aplicam.
+ */
+.commit-main > .commit-subject {
+  flex-shrink: 9999;
+  min-width: 72px;
+}
+.commit-main > .ref,
+.commit-main > .ref-group {
+  flex-shrink: 1;
+  min-width: 28px;
+}
+.commit-main > .ref {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.commit-main > .ref-group > .ref {
+  display: block;
+  flex-shrink: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.commit-main > .ref-more,
+.commit-main > .ref-head {
+  flex-shrink: 0;
+}
 /* Local e remotas do mesmo commit num rótulo só: cada segmento perde os cantos das divisas internas. Lógico (RTL). */
 .ref-group {
   display: inline-flex;

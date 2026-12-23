@@ -1,9 +1,11 @@
-// Teto de etiquetas no History (#293): um commit com muitas branches mostra no máximo três etiquetas (um grupo local com
+// Teto de etiquetas no History (#293): um commit com muitas branches mostra no máximo duas etiquetas (um grupo local com
 // remotas conta como uma), no máximo dois segmentos remotos por grupo, e o resto vira um `+N` cuja dica lista até 20
-// nomes. Cada caso tem o seu commit: (a) 200 branches num commit que não é o topo; (b) uma local com 30 remotas, num
-// grupo só; (c) o topo, com a atual e cinco branches que vêm antes dela na ordem do git; (d) o menu do `+N` faz checkout
-// de uma escondida, que passa a aparecer como atual; (e) HEAD destacado no commit de (a). Os refs entram de uma vez com
-// `update-ref --stdin` (um processo, fora do backend, como o `app.git`); as esperas são por condição.
+// nomes. Cada etiqueta é encurtada para o assunto do commit caber (no mínimo 72 px visíveis). Cada caso tem o seu
+// commit: (a) 200 branches num commit que não é o topo; (b) uma local com 30 remotas, num grupo só; (c) o topo, com a
+// atual e cinco branches que vêm antes dela na ordem do git; (d) o menu do `+N` faz checkout de uma escondida, que passa
+// a aparecer como atual; (e) HEAD destacado no commit de (a); (f) quatro branches de nomes longos, que são encurtadas.
+// Os refs entram de uma vez com `update-ref --stdin` (um processo, fora do backend, como o `app.git`); as esperas são
+// por condição.
 import { execFile } from 'node:child_process'
 
 /** Sha curto, como a linha mostra (`shortSha`). */
@@ -11,6 +13,10 @@ const curto = (sha) => sha.slice(0, 7)
 /** Branches do caso (a). Nomes de três dígitos: nenhum é prefixo de outro, então o `menuTem` não confunde dois. */
 const TOTAL_RAMOS = 200
 const ramo = (i) => `ramo-${String(i).padStart(3, '0')}`
+/** Nomes longos do caso (f): cerca de 42 caracteres, para a etiqueta ser encurtada. */
+const longo = (i) => `feature/etiqueta-com-nome-muito-comprido-${i}`
+/** Largura mínima do assunto visível, em px. Abaixo disso a mensagem do commit não se lê. */
+const LARGURA_MINIMA_ASSUNTO = 71
 
 /** Roda o git com uma entrada no stdin. Um processo só, fora do backend: não entra na conta de processos. */
 function gitComEntrada(dir, args, entrada) {
@@ -22,8 +28,9 @@ function gitComEntrada(dir, args, entrada) {
 
 /**
  * Estado da linha do commit no History, lido na página: as etiquetas (um grupo vem como `{ grupo: [segmentos] }`), a
- * atual, o HEAD, o `+N` com a dica e as medidas do teto (nós do `.commit-main`, e se o assunto e o `+N` cabem dentro
- * dele). Roda na página, então não usa nada de fora da função.
+ * atual, o HEAD, o `+N` com a dica e as medidas do teto. Largura do assunto é a parte dele que cai dentro do
+ * `.commit-main`; a etiqueta atual e o `+N` contam só se a caixa inteira estiver dentro. Roda na página, então não usa
+ * nada de fora da função.
  */
 function estadoLinha(sha7) {
   const linha = [...document.querySelectorAll('.commit-row')].find((r) => r.querySelector('.commit-sha')?.textContent?.trim() === sha7)
@@ -36,16 +43,26 @@ function estadoLinha(sha7) {
   }
   const rotulos = [...main.children].filter((el) => el.matches('.ref, .ref-group') && !el.matches('.ref-more'))
   const mais = main.querySelector('.ref-more')
+  const atual = main.querySelector('.ref-current')
   const assunto = main.querySelector('.commit-subject')
+  const caixaAssunto = assunto?.getBoundingClientRect()
   return {
     rotulos: rotulos.map((el) => (el.classList.contains('ref-group') ? { grupo: [...el.children].map((s) => s.textContent.trim()) } : el.textContent.trim())),
-    atual: main.querySelector('.ref-current')?.textContent.trim() ?? null,
+    // Etiqueta simples: se foi encurtada (o conteúdo não cabe) e qual é a primeira linha da dica.
+    detalhe: rotulos
+      .filter((el) => !el.classList.contains('ref-group'))
+      .map((el) => ({ texto: el.textContent.trim(), encurtada: el.scrollWidth > el.clientWidth, titulo: el.title.split('\n')[0] })),
+    atual: atual?.textContent.trim() ?? null,
+    atualTitulo: atual ? atual.title.split('\n')[0] : null,
+    atualDentro: atual ? dentro(atual) : false,
+    atualLargura: atual ? Math.round(atual.getBoundingClientRect().width) : 0,
     head: main.querySelector('.ref-head') !== null,
     mais: mais ? mais.textContent.trim() : null,
     dica: mais ? mais.title.split('\n') : null,
     maisDentro: mais ? dentro(mais) : false,
     nos: main.querySelectorAll('*').length,
-    assuntoVisivel: assunto ? assunto.getBoundingClientRect().width > 0 && assunto.getBoundingClientRect().right <= area.right : false
+    assuntoLargura: caixaAssunto ? Math.round(Math.min(caixaAssunto.right, area.right) - Math.max(caixaAssunto.left, area.left)) : 0,
+    assuntoDentro: caixaAssunto ? caixaAssunto.right <= area.right : false
   }
 }
 
@@ -68,6 +85,8 @@ export default {
         for (let i = 0; i < 30; i++) entrada.push(`create refs/remotes/r${String(i).padStart(2, '0')}/solo ${demo.count}`)
         // (c) cinco branches antes de `main` na ordem do git, no topo.
         for (let i = 1; i <= 5; i++) entrada.push(`create refs/heads/aaa${i} ${demo.merge}`)
+        // (f) quatro branches de nomes longos no commit `loginSession`, que não tem outra ref.
+        for (let i = 1; i <= 4; i++) entrada.push(`create refs/heads/${longo(i)} ${demo.loginSession}`)
         await gitComEntrada(dir, ['update-ref', '--stdin'], entrada.join('\n') + '\n')
       }
     })
@@ -80,20 +99,25 @@ export default {
         const estado = await app.page.evaluate(estadoLinha, curto(sha))
         return estado && pronta(estado) ? estado : null
       }, rotulo)
+    // Conferência de todo caso: o assunto segue legível e o `+N` cabe inteiro na linha. A largura vai na falha.
+    const cabe = (x, rotulo) => {
+      expect.verdadeiro(x.assuntoLargura >= LARGURA_MINIMA_ASSUNTO, `${rotulo}: largura visível do assunto ${x.assuntoLargura} px, mínimo ${LARGURA_MINIMA_ASSUNTO}`)
+      expect.verdadeiro(x.assuntoDentro, `${rotulo}: o assunto passa da borda do commit-main`)
+      expect.verdadeiro(x.maisDentro, `${rotulo}: o +N não cabe inteiro no commit-main`)
+    }
 
     await app.aba('History')
     await expect.visivel('.commit-row', 5)
 
-    // (a) 200 refs: três etiquetas, "+197", a dica com 20 nomes e "and 177 more", e a linha não estoura o assunto.
+    // (a) 200 refs: duas etiquetas, "+198", a dica com 20 nomes e "and 178 more", e a linha não estoura o assunto.
     const muitas = await linhaCom(ids.discount, (e) => e.mais !== null, 'linha do commit de 200 branches com +N')
-    expect.igual(muitas.rotulos.length, 3, 'etiquetas visíveis (a)')
-    expect.igual(muitas.mais, '+197', 'refs escondidas (a)')
+    expect.igual(muitas.rotulos.length, 2, 'etiquetas visíveis (a)')
+    expect.igual(muitas.mais, '+198', 'refs escondidas (a)')
     expect.igual(muitas.dica.length, 21, 'linhas da dica (a)')
-    expect.igual(muitas.dica.at(-1), 'and 177 more', 'última linha da dica (a)')
+    expect.igual(muitas.dica.at(-1), 'and 178 more', 'última linha da dica (a)')
     expect.verdadeiro(muitas.dica.slice(0, -1).every((n) => /^ramo-\d{3}$/.test(n)), `nomes da dica (a): ${muitas.dica}`)
     expect.verdadeiro(muitas.nos <= 12, `nós do commit-main (a): ${muitas.nos}, teto 12`)
-    expect.verdadeiro(muitas.assuntoVisivel, 'assunto do commit visível ao lado das etiquetas (a)')
-    expect.verdadeiro(muitas.maisDentro, 'caixa inteira do +N dentro do commit-main (a)')
+    cabe(muitas, '(a)')
 
     // (b) uma local e 30 remotas: um grupo só, com a local e duas remotas, e "+28"; a dica conta as outras 28.
     const remotas = await linhaCom(ids.count, (e) => e.mais !== null, 'linha do commit com 30 remotas e +N')
@@ -102,15 +126,21 @@ export default {
     expect.igual(remotas.rotulos[0].grupo[0], 'solo', 'a local vem primeiro no grupo (b)')
     expect.igual(remotas.mais, '+28', 'refs escondidas (b)')
     expect.igual(remotas.dica.at(-1), 'and 8 more', 'última linha da dica (b)')
+    cabe(remotas, '(b)')
 
-    // (c) topo: a atual aparece mesmo com cinco branches antes dela na ordem do git. "✓ main", três etiquetas, "+3".
+    // (c) topo: a atual aparece mesmo com cinco branches antes dela na ordem do git. Duas etiquetas ("✓ main" e uma
+    // aaa), "+4"; as quatro escondidas são aaa e a dica da atual começa pelo nome completo.
     const topo = await linhaCom(ids.merge, (e) => e.mais !== null, 'linha do topo com +N')
     expect.igual(topo.atual, '✓ main', 'branch atual visível no topo (c)')
-    expect.igual(topo.rotulos.length, 3, 'etiquetas visíveis (c)')
-    expect.igual(topo.mais, '+3', 'refs escondidas (c)')
-    expect.igual(topo.dica.filter((n) => /^aaa\d$/.test(n)).length, 3, 'as três escondidas da dica são aaa (c)')
+    expect.igual(topo.atualTitulo, 'main', 'dica da branch atual começa pelo nome completo (c)')
+    expect.verdadeiro(topo.atualDentro && topo.atualLargura > 0, `caixa da branch atual dentro do commit-main (c): largura ${topo.atualLargura} px`)
+    expect.igual(topo.rotulos.length, 2, 'etiquetas visíveis (c)')
+    expect.igual(topo.mais, '+4', 'refs escondidas (c)')
+    expect.igual(topo.dica.length, 4, 'linhas da dica (c)')
+    expect.igual(topo.dica.filter((n) => /^aaa\d$/.test(n)).length, 4, 'as quatro escondidas da dica são aaa (c)')
+    cabe(topo, '(c)')
 
-    // (d) o menu do +N tem o checkout de uma escondida; ao fazê-lo, ela vira a atual, e a linha segue com três e "+197".
+    // (d) o menu do +N tem o checkout de uma escondida; ao fazê-lo, ela vira a atual, e a linha segue com duas e "+198".
     const escondida = muitas.dica[0]
     await linhaDe(ids.discount).locator('.ref-more').click({ button: 'right' })
     await app.page.locator('.context-menu').waitFor()
@@ -118,18 +148,30 @@ export default {
     await menuTem(`Checkout ${escondida}`).click()
     await expect.ate(async () => ((await app.git('branch', '--show-current')).trim() === escondida ? true : null), `branch atual no git é ${escondida}`)
     const trocada = await linhaCom(ids.discount, (e) => e.atual === `✓ ${escondida}`, `linha com ${escondida} como atual`)
-    expect.igual(trocada.rotulos.length, 3, 'etiquetas visíveis depois do checkout (d)')
-    expect.igual(trocada.mais, '+197', 'refs escondidas depois do checkout (d)')
+    expect.verdadeiro(trocada.atualDentro && trocada.atualLargura > 0, `caixa da branch atual dentro do commit-main (d): largura ${trocada.atualLargura} px`)
+    expect.igual(trocada.rotulos.length, 2, 'etiquetas visíveis depois do checkout (d)')
+    expect.igual(trocada.mais, '+198', 'refs escondidas depois do checkout (d)')
+    cabe(trocada, '(d)')
 
     // (e) HEAD destacado no mesmo commit, pelo item "Checkout this commit (detached HEAD)" (a atualização externa do
-    // git não é conferida aqui). HEAD conta como uma ref: 200 branches + HEAD, três visíveis e "+198".
+    // git não é conferida aqui). HEAD conta como uma ref: 200 branches + HEAD, duas visíveis e "+199".
     await linhaDe(ids.discount).locator('.commit-subject').click({ button: 'right' })
     await app.page.locator('.context-menu').waitFor()
     await menuTem('Checkout this commit (detached HEAD)').click()
     await expect.ate(async () => ((await app.git('branch', '--show-current')).trim() === '' ? true : null), 'HEAD destacado no git')
     const destacada = await linhaCom(ids.discount, (e) => e.head && e.mais !== null, 'linha com HEAD destacado e +N')
     expect.verdadeiro(destacada.rotulos.includes('HEAD'), `HEAD visível na linha (e): ${destacada.rotulos}`)
-    expect.igual(destacada.rotulos.length, 3, 'etiquetas visíveis com HEAD destacado (e)')
-    expect.igual(destacada.mais, '+198', 'refs escondidas com HEAD destacado (e)')
+    expect.igual(destacada.rotulos.length, 2, 'etiquetas visíveis com HEAD destacado (e)')
+    expect.igual(destacada.mais, '+199', 'refs escondidas com HEAD destacado (e)')
+    cabe(destacada, '(e)')
+
+    // (f) nomes longos: duas etiquetas, "+2", cada uma encurtada (o conteúdo não cabe na caixa) com a dica começando
+    // pelo nome completo, e o assunto e o +N dentro da linha.
+    const longos = await linhaCom(ids.loginSession, (e) => e.mais !== null, 'linha dos nomes longos com +N')
+    expect.igual(longos.rotulos.length, 2, 'etiquetas visíveis (f)')
+    expect.igual(longos.mais, '+2', 'refs escondidas (f)')
+    expect.igual(longos.detalhe.map((d) => d.encurtada), [true, true], 'etiquetas encurtadas (f)')
+    expect.igual(longos.detalhe.map((d) => d.titulo), longos.detalhe.map((d) => d.texto), 'dica das etiquetas começa pelo nome completo (f)')
+    cabe(longos, '(f)')
   }
 }

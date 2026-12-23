@@ -953,7 +953,8 @@ function RefBadges({ refs, color, branchByName, handlers }: { refs: string[]; co
     <>
       {visible.map(({ ref, remotes }) => {
         if (ref === 'HEAD') return <span key={ref} className="ref ref-head">HEAD</span>
-        if (ref.startsWith('tag: ')) return <span key={ref} className="ref ref-tag">⌂ {ref.slice(5)}</span>
+        // O nome da tag vai no `title`: com as reticências da coluna estreita, a etiqueta pode cortar o texto.
+        if (ref.startsWith('tag: ')) return <span key={ref} className="ref ref-tag" title={ref.slice(5)}>⌂ {ref.slice(5)}</span>
         // A branch atual vem com o prefixo `HEAD -> `; a ref do grupo é a da local, então o nome sai dela.
         const current = ref.startsWith('HEAD -> ')
         const name = current ? ref.slice(8) : ref
@@ -989,8 +990,8 @@ const BranchBadge = memo(function BranchBadge({ name, label, color, remote, hand
     (p) => !remote && p.type !== 'files' && !(p.type === 'branch' && p.name === name),
     (p) => handlers.current.dropOnBranch(p, name)
   )
-  // Segmento com outro texto (`origin`): a dica começa pelo nome completo. Com o mesmo texto, a dica é a de sempre.
-  const dica = `${current ? t('toolbar.currentBranch') : remote ? t('history.badge.remote') : t('history.badge.local')}\n${t('sidebar.branchTooltip')}`
+  // A dica começa sempre pelo nome completo: com reticências (coluna estreita), é ele que mostra o texto inteiro.
+  const dica =`${current ? t('toolbar.currentBranch') : remote ? t('history.badge.remote') : t('history.badge.local')}\n${t('sidebar.branchTooltip')}`
   return (
     <span
       className={`ref ${remote ? 'ref-remote' : 'ref-branch'} ${current ? 'ref-current' : ''} ${drop.over ? 'drop-over' : ''}`}
@@ -1006,7 +1007,7 @@ const BranchBadge = memo(function BranchBadge({ name, label, color, remote, hand
         e.stopPropagation()
         handlers.current.checkoutBranch(name)
       }}
-      title={label !== undefined && label !== name ? `${name}\n${dica}` : dica}
+      title={`${name}\n${dica}`}
       {...drop.props}
     >
       {current ? '✓ ' : ''}

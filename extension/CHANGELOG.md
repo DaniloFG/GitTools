@@ -32,7 +32,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - File menus in History, Changes, Files and Compare share the same items, and "Open in editor" is named after the editor in use. The "Open in editor" button left the toolbar.
 - The conflict editor opens only regular files up to 2 MB.
 - In History, a local branch and its remote branch on the same commit now share one label.
-- In History, a commit with many branches and tags shows at most three labels and a "+N" whose tooltip lists the rest; the current branch always stays visible.
+- In History, a commit with many branches and tags shows at most two labels and a "+N" whose tooltip lists the rest; long names are shortened so the commit message stays visible. The current branch always stays visible.
 
 ### Fixed
 
