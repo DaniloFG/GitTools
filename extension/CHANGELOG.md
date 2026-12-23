@@ -40,7 +40,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Remotes with a slash in their name (such as `my/remote`) are shown in full; checking out, updating and deleting their branches works, and so do adding, editing, renaming and removing the remote and choosing it in the push dialog.
 - A tag with the same name as a branch is listed by its own name, and deleting it, checking it out, comparing it and creating a branch from it use the tag.
 - History branch labels work when your git configuration sets `log.decorate` to `full`.
-- On Windows, switching branches or merging no longer writes files outside the repository through an untracked folder junction; the operation is refused and lists the path.
+- On Windows, switching or creating branches, merging, pulling, resetting, cherry-picking, reverting, rebasing, saving or applying a stash and restoring a file no longer write outside the repository through an untracked folder junction; the operation is refused and lists the path.
+- Bringing changes or lines from a commit no longer writes outside the repository through a symbolic link; the operation is refused and lists the path.
+- Bringing or restoring a file whose name has characters such as `[`, `]` or `*` no longer changes other files that match it as a pattern.
+- Removing a push URL from a remote works with Windows folder paths and no longer removes other URLs that contain the same text.
 - A renamed file with a small edit now shows only the changed lines, not the whole file as new, in Changes (staged), Compare and the file history.
 - The diff window now opens the whole file when "Whole file" is turned on in Settings.
 - Clicking "Uncommitted changes" in History updates the file panel.

@@ -491,19 +491,15 @@ function execute(
     const stdout = Buffer.concat(out).toString('utf8')
     const stderr = Buffer.concat(err).toString('utf8')
     const exitCode = code ?? -1
-    if (timedOut) {
-      const message = t('gitTerminal.timeout', { seconds: Math.round((options.timeoutMs ?? 0) / 1000) })
+    if (timedOut || aborted) {
+      const message = timedOut
+        ? t('gitTerminal.timeout', { seconds: Math.round((options.timeoutMs ?? 0) / 1000) })
+        : t('core.gitCanceled')
       log.finish(-1, message)
-      reject(new GitError(message, args, -1, stdout, stderr, truncated))
-    } else if (aborted) {
-      const message = t('core.gitCanceled')
-      log.finish(-1, message)
-      reject(new GitError(message, args, -1, stdout, stderr, truncated, true))
-    } else if (stoppedAtLimit) {
-      // Parado de propósito no teto: o que chegou é o resultado, não um erro.
-      log.finish(exitCode)
-      resolve({ stdout, stderr, exitCode, truncated: true })
-    } else if ((options.okExitCodes ?? [0]).includes(exitCode)) {
+      // Com os dois, o tempo limite vem primeiro: não sai como cancelado.
+      reject(new GitError(message, args, -1, stdout, stderr, truncated, !timedOut))
+    } else if (stoppedAtLimit || (options.okExitCodes ?? [0]).includes(exitCode)) {
+      // Parado de propósito no teto (`truncated` já é verdadeiro): o que chegou é o resultado, não um erro.
       log.finish(exitCode)
       resolve({ stdout, stderr, exitCode, truncated })
     } else {
