@@ -43,11 +43,12 @@ async function withRemote(branch = 'x') {
 
   const server = tempDir()
   const serverGit = async (...args: string[]) => (await runGit(server, args)).stdout.trim()
-  await serverGit('clone', '-q', bare, '.')
+  // O `-c` do clone grava `core.autocrlf=false` antes do checkout: no Windows, um clone sem ele sai com CRLF e o
+  // commit do servidor alteraria o a.txt sem querer.
+  await serverGit('clone', '-q', '-c', 'core.autocrlf=false', bare, '.')
   await serverGit('config', 'user.name', 'Server')
   await serverGit('config', 'user.email', 'server@example.com')
   await serverGit('config', 'commit.gpgsign', 'false')
-  await serverGit('config', 'core.autocrlf', 'false')
   const publish = async (files: Record<string, string>, remove: string[] = [], target = branch) => {
     await serverGit('checkout', '-q', target)
     for (const path of remove) rmSync(join(server, path), { recursive: true })
