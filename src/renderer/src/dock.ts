@@ -435,8 +435,8 @@ const EDGE_SHARE = 0.25
 
 /**
  * Move um painel. Dentro do mesmo grupo, `index` se refere à lista antes da mudança (o lugar onde a aba
- * foi solta). O painel movido fica visível; grupos que ficam vazios somem e a árvore se ajusta. `screen` é a tela em
- * que ele foi movido: é nela que ele fica escolhido no grupo de destino.
+ * foi solta). Grupos que ficam vazios somem e a árvore se ajusta. `screen` é a tela em que o painel foi movido: é nela
+ * que ele fica escolhido no grupo de destino e, se é a tela dele, volta a aparecer caso estivesse escondido.
  */
 export function moveView(state: DockState, view: ViewId, target: DropTarget, screen: ScreenId = screenOf(view)): DockState {
   const source = findGroup(state, view)
@@ -483,7 +483,7 @@ export function moveView(state: DockState, view: ViewId, target: DropTarget, scr
       next.root = split(newId(next, 'd'), dir, startsLine(target.side) ? [EDGE_SHARE, 1 - EDGE_SHARE] : [1 - EDGE_SHARE, EDGE_SHARE], startsLine(target.side) ? [fresh, root] : [root, fresh])
     }
   }
-  next.hidden = next.hidden.filter((v) => v !== view)
+  if (screenOf(view) === screen) next.hidden = next.hidden.filter((v) => v !== view)
   next.root = normalize(next.root) ?? defaultDock().root
   next.screenSizes = pruneScreenSizes(next.screenSizes, next.root)
   return next
@@ -509,18 +509,22 @@ export function hideView(state: DockState, view: ViewId): DockState {
   return state.hidden.includes(view) ? state : { ...state, hidden: [...state.hidden, view] }
 }
 
-/** Torna o painel visível e o escolhe, na tela dada, como aba do grupo dele. */
+/**
+ * Escolhe o painel, na tela dada, como aba do grupo dele. Na tela dele, um painel escondido volta a aparecer; escolhê-lo
+ * numa tela em que está fixado não o reabre na dele (`hidden` só vale lá, ver `inScreen`).
+ */
 export function activateView(state: DockState, view: ViewId, screen: ScreenId = screenOf(view)): DockState {
   const g = findGroup(state, view)
   if (!g) return state
   // Já está à frente na tela: nada a mudar. Com a escolha da tela gravada, só ela decide; sem ela, vale a escolhida,
   // ou a primeira quando nenhuma foi escolhida. Sem escolhida mas com recentes, quem está à frente depende delas: a
   // escolha precisa ser gravada.
+  const reopen = screenOf(view) === screen && state.hidden.includes(view)
   const own = g.chosen?.[screen]
-  if ((own ? own === view : g.active === view || (!g.active && !g.recent && g.views[0] === view)) && !state.hidden.includes(view)) return state
+  if ((own ? own === view : g.active === view || (!g.active && !g.recent && g.views[0] === view)) && !reopen) return state
   const next = cloneDock(state)
   choose(state, findGroup(next, view)!, view, screen)
-  next.hidden = next.hidden.filter((v) => v !== view)
+  if (reopen) next.hidden = next.hidden.filter((v) => v !== view)
   return next
 }
 
