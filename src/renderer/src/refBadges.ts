@@ -107,7 +107,7 @@ export function limitRefs(items: readonly RefItem[], branches: ReadonlyMap<strin
   const pesoDe = (ref: string) => {
     const nome = refName(ref).toLowerCase()
     const casa = termos.filter((t) => nome.includes(t)).length
-    // Tag nunca é procurada no mapa: o nome dela não é de branch.
+    // Tag nunca é procurada no mapa: o nome dela não é de branch. Com tag e branch de mesmo nome, a lista de branches traz `heads/x` e a busca por `x` falha; a local pesa como desconhecida até a #294.
     const tipo = ref.startsWith('tag: ') ? 2 : branches.get(ref)?.remote === null ? 0 : 1
     return tipo - casa * 3
   }
