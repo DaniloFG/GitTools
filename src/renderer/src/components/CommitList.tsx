@@ -18,6 +18,7 @@ import { clampGraphWidth, GRAPH_MIN_WIDTH, parseGraphWidth, resolveGraphWidth } 
 import { git } from '../git'
 import { dateFormatKey, formatGridDateTime, getCurrentLocale, t, type MessageKey } from '../i18n'
 import { graphFor, laneColor, matchesCommit, refName, type GraphRow } from '../graph'
+import { groupRefs } from '../refBadges'
 import { useDrop } from '../useDrop'
 import { FileEntries } from './FileList'
 import { FileViewOptions } from './ViewOptions'
@@ -282,8 +283,6 @@ export function CommitList({
     for (const b of data.branches) if (!map.has(b.name)) map.set(b.name, b)
     return map
   }, [data.branches])
-  /** Nomes de branches remotas: as etiquetas precisam disso para a classe e o arrasto; muda só com `data.branches`. */
-  const remoteNames = useMemo(() => new Set([...branchByName.values()].filter((b) => b.remote).map((b) => b.name)), [branchByName])
 
   handlers.current = {
     click,
@@ -501,7 +500,7 @@ export function CommitList({
                 query={searching ? deferredQuery : ''}
                 handlers={handlers}
                 dateKey={dateKey}
-                remoteNames={remoteNames}
+                branchByName={branchByName}
               />
               {open && (
                 <CommitFiles
@@ -549,14 +548,15 @@ interface RowProps {
   handlers: React.RefObject<RowHandlers>
   /** Muda com o formato de datas e o idioma: a linha é memorizada e precisa saber que deve se redesenhar. */
   dateKey: string
-  remoteNames: ReadonlySet<string>
+  /** Mapa estável por nome (muda só com `data.branches`): as etiquetas leem dele o que precisam para agrupar e desenhar. */
+  branchByName: ReadonlyMap<string, BranchInfo>
 }
 
 /**
  * Uma linha do histórico. Memorizada: clicar numa linha só redesenha a que perdeu e a que ganhou a
  * seleção, não as centenas de outras.
  */
-const CommitRow = memo(function CommitRow({ commit, row, pos, selected, open, template, columns, graphWidth, searching, query, handlers, remoteNames }: RowProps) {
+const CommitRow = memo(function CommitRow({ commit, row, pos, selected, open, template, columns, graphWidth, searching, query, handlers, branchByName }: RowProps) {
   // `dateKey` só existe para invalidar a memorização; a data é escrita pelas funções de formato.
   return (
     <div
@@ -602,7 +602,7 @@ const CommitRow = memo(function CommitRow({ commit, row, pos, selected, open, te
           case 'subject':
             return (
               <div key={column} className="commit-main">
-                <RefBadges refs={commit.refs} color={row.color} remoteNames={remoteNames} handlers={handlers} />
+                <RefBadges refs={commit.refs} color={row.color} branchByName={branchByName} handlers={handlers} />
                 <span className="commit-subject">
                   <Highlight text={commit.subject} query={query} />
                 </span>
@@ -943,14 +943,25 @@ function CommitFiles({
   )
 }
 
-function RefBadges({ refs, color, remoteNames, handlers }: { refs: string[]; color: number; remoteNames: ReadonlySet<string>; handlers: React.RefObject<RowHandlers> }) {
+function RefBadges({ refs, color, branchByName, handlers }: { refs: string[]; color: number; branchByName: ReadonlyMap<string, BranchInfo>; handlers: React.RefObject<RowHandlers> }) {
   return (
     <>
-      {refs.map((ref) => {
+      {groupRefs(refs, branchByName).map(({ ref, remotes }) => {
         if (ref === 'HEAD') return <span key={ref} className="ref ref-head">HEAD</span>
-        if (ref.startsWith('HEAD -> ')) return <BranchBadge key={ref} name={ref.slice(8)} color={color} remoteNames={remoteNames} handlers={handlers} current />
         if (ref.startsWith('tag: ')) return <span key={ref} className="ref ref-tag">⌂ {ref.slice(5)}</span>
-        return <BranchBadge key={ref} name={ref} color={color} remoteNames={remoteNames} handlers={handlers} />
+        // A branch atual vem com o prefixo `HEAD -> `; a ref do grupo é a da local, então o nome sai dela.
+        const current = ref.startsWith('HEAD -> ')
+        const name = current ? ref.slice(8) : ref
+        const local = <BranchBadge key={ref} name={name} color={color} remote={!!branchByName.get(name)?.remote} handlers={handlers} current={current} />
+        if (!remotes) return local
+        return (
+          <span key={ref} className="ref-group">
+            {local}
+            {remotes.map((s) => (
+              <BranchBadge key={s.name} name={s.name} label={s.label} color={color} remote handlers={handlers} />
+            ))}
+          </span>
+        )
       })}
     </>
   )
@@ -959,14 +970,16 @@ function RefBadges({ refs, color, remoteNames, handlers }: { refs: string[]; col
 /**
  * Etiqueta de branch no histórico, na cor da trilha dela: pode ser arrastada, recebe itens soltos e
  * tem o menu da branch no botão direito (o checkout leva para a branch, não para um HEAD destacado).
- * Memorizada: só recebe primitivos, um Set estável e a ref de handlers.
+ * `label` é o texto do segmento de um grupo (`origin`); `name` continua sendo a branch em menu, arrasto e duplo clique.
+ * Memorizada: só recebe primitivos e a ref de handlers.
  */
-const BranchBadge = memo(function BranchBadge({ name, color, remoteNames, handlers, current = false }: { name: string; color: number; remoteNames: ReadonlySet<string>; handlers: React.RefObject<RowHandlers>; current?: boolean }) {
-  const remote = remoteNames.has(name)
+const BranchBadge = memo(function BranchBadge({ name, label, color, remote, handlers, current = false }: { name: string; label?: string; color: number; remote: boolean; handlers: React.RefObject<RowHandlers>; current?: boolean }) {
   const drop = useDrop(
     (p) => !remote && p.type !== 'files' && !(p.type === 'branch' && p.name === name),
     (p) => handlers.current.dropOnBranch(p, name)
   )
+  // Segmento com outro texto (`origin`): a dica começa pelo nome completo. Com o mesmo texto, a dica é a de sempre.
+  const dica = `${current ? t('toolbar.currentBranch') : remote ? t('history.badge.remote') : t('history.badge.local')}\n${t('sidebar.branchTooltip')}`
   return (
     <span
       className={`ref ${remote ? 'ref-remote' : 'ref-branch'} ${current ? 'ref-current' : ''} ${drop.over ? 'drop-over' : ''}`}
@@ -982,11 +995,11 @@ const BranchBadge = memo(function BranchBadge({ name, color, remoteNames, handle
         e.stopPropagation()
         handlers.current.checkoutBranch(name)
       }}
-      title={`${current ? t('toolbar.currentBranch') : remote ? t('history.badge.remote') : t('history.badge.local')}\n${t('sidebar.branchTooltip')}`}
+      title={label !== undefined && label !== name ? `${name}\n${dica}` : dica}
       {...drop.props}
     >
       {current ? '✓ ' : ''}
-      {name}
+      {label ?? name}
     </span>
   )
 })

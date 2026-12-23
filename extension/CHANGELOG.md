@@ -31,6 +31,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - The buttons above the diff moved into the "Options" submenu of the diff's ⋯ menu.
 - File menus in History, Changes, Files and Compare share the same items, and "Open in editor" is named after the editor in use. The "Open in editor" button left the toolbar.
 - The conflict editor opens only regular files up to 2 MB.
+- In History, a local branch and its remote branch on the same commit now share one label.
 
 ### Fixed
 
