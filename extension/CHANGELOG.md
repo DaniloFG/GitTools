@@ -54,6 +54,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - On Windows, a git command that finishes no longer fails with a "file is busy" error (EBUSY).
 - Clicking History, Changes or another screen button no longer reopens panels you closed or switches the tab you had selected.
 - A panel shown on more than one screen no longer replaces the tab you selected on another screen.
+- "Show changes" on the Conflicts screen brings back the Commit panel if you had closed it, so you can finish the merge.
 
 ## [0.13.0] - 2026-11-11
 
