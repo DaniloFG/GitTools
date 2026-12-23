@@ -22,6 +22,8 @@ export function comparablePath(folder: string): string {
   return process.platform === 'win32' ? real.toLowerCase() : real
 }
 
+const outsideRepository = () => new Error(t('main.outsideRepository'))
+
 /**
  * Resolve `relative` dentro de `root` e devolve o caminho absoluto no formato do sistema (no Windows,
  * com `\`). O git informa a raiz com `/` (ex.: `C:/Users/ana/projeto`), então a comparação é feita
@@ -31,7 +33,7 @@ export function resolveInside(root: string, relative: string, api: Pick<typeof p
   const base = api.resolve(root)
   const full = api.resolve(base, relative)
   const rel = api.relative(base, full)
-  if (rel === '..' || rel.startsWith(`..${api.sep}`) || api.isAbsolute(rel)) throw new Error(t('main.outsideRepository'))
+  if (rel === '..' || rel.startsWith(`..${api.sep}`) || api.isAbsolute(rel)) throw outsideRepository()
   return full
 }
 
@@ -85,7 +87,7 @@ function isWithin(child: string, parent: string): boolean {
 export async function resolveInsideReal(root: string, relative: string): Promise<string> {
   const full = resolveInside(root, relative)
   const [realRoot, real] = await Promise.all([realRootOf(root), realExisting(full)])
-  if (!isWithin(caseKey(real), caseKey(realRoot))) throw new Error(t('main.outsideRepository'))
+  if (!isWithin(caseKey(real), caseKey(realRoot))) throw outsideRepository()
   return full
 }
 
@@ -100,7 +102,7 @@ export async function resolveInsideParent(root: string, relative: string): Promi
   const full = resolveInside(root, relative)
   if (full === path.resolve(root)) return full
   const [realRoot, real] = await Promise.all([realRootOf(root), realExisting(path.dirname(full))])
-  if (!isWithin(caseKey(real), caseKey(realRoot))) throw new Error(t('main.outsideRepository'))
+  if (!isWithin(caseKey(real), caseKey(realRoot))) throw outsideRepository()
   return full
 }
 
@@ -115,7 +117,7 @@ export async function openRegularFile(full: string): Promise<FileHandle> {
   const handle = await open(full, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0))
   try {
     const regular = (await handle.stat()).isFile() && (constants.O_NOFOLLOW ? true : (await lstat(full)).isFile())
-    if (!regular) throw new Error(t('main.outsideRepository'))
+    if (!regular) throw outsideRepository()
     return handle
   } catch (error) {
     await handle.close()

@@ -498,6 +498,11 @@ const DISK_CHECKS_AT_ONCE = 8
  */
 type LinkCheck = 'switch' | 'round-trip' | 'merge' | 'tree'
 
+/** Os caminhos pedidos são nomes, nunca padrões: um arquivo chamado `*.txt` ou `:(top)x` é só um arquivo. */
+const LITERAL = '--literal-pathspecs'
+/** Cada item numa linha, para os comandos que leem a entrada padrão: a linha de comando não tem esse tamanho. */
+const asLines = (items: readonly string[]) => items.map((item) => `${item}\n`).join('')
+
 /** Só o git do Windows atravessa junção. Função, e não constante: os testes trocam a plataforma em execução. */
 const onWindows = () => process.platform === 'win32'
 
@@ -719,8 +724,7 @@ export class GitRepository implements RepoApi {
    * lote (sem ele, o lote que só tivesse um dos dois lados sairia como remoção ou criação).
    */
   private async patchForPaths(base: string, sha: string, paths: string[]): Promise<string> {
-    // Literal: um nome com `[` ou `*` não pode trazer outro arquivo junto.
-    const prefix = ['--literal-pathspecs', ...DIFF_ARGS, '--binary', '--no-renames', base, sha, '--']
+    const prefix = [LITERAL, ...DIFF_ARGS, '--binary', '--no-renames', base, sha, '--']
     const results = await this.gitInBatches(prefix, paths)
     return results.map((r) => r.stdout).join('')
   }
@@ -1367,7 +1371,7 @@ export class GitRepository implements RepoApi {
    * o que a local deixou de rastrear e o outro lado não tocou: erra para o lado que não perde arquivo.
    */
   private async changedSinceBase(target: string, paths: readonly string[]): Promise<string[] | null> {
-    const prefix = ['--literal-pathspecs', 'diff', '-z', '--name-only', '--no-renames', `HEAD...${target}`, '--']
+    const prefix = [LITERAL, 'diff', '-z', '--name-only', '--no-renames', `HEAD...${target}`, '--']
     const results = await this.gitInBatches(prefix, paths)
     return results.some((r) => r.stderr.includes('multiple merge bases')) ? null : splitNul(results)
   }
@@ -1707,7 +1711,7 @@ export class GitRepository implements RepoApi {
   private async orderCommits(shas: string[]): Promise<{ ordered: string[]; parents: Map<string, string[]> }> {
     shas.forEach(assertCommit)
     const stdout = await this.output(['rev-list', '--no-walk=sorted', '--parents', '--stdin', '--format=%ct', '--'], {
-      input: shas.map((s) => `${s}\n`).join('')
+      input: asLines(shas)
     })
     // Saída: "commit <sha> <pais...>" seguida de uma linha com a data, para cada commit.
     const parents = new Map<string, string[]>()
@@ -1806,7 +1810,7 @@ export class GitRepository implements RepoApi {
     if (hasMerge) args.push('-m', '1')
     try {
       // Os commits vão pela entrada padrão (`--stdin`), na ordem em que o cherry-pick os aplica: sem limite de tamanho.
-      await this.git([...args, '--stdin'], { input: ordered.map((s) => `${s}\n`).join('') })
+      await this.git([...args, '--stdin'], { input: asLines(ordered) })
       this.cherryTotal = 0
       return succeeded(t('core.commitsApplied', { count: ordered.length, target }))
     } catch (error) {
@@ -1913,7 +1917,7 @@ export class GitRepository implements RepoApi {
     } finally {
       const stdout = await this.output(['for-each-ref', '--format=%(refname)', namespace])
       const refs = nonEmptyLines(stdout)
-      if (refs.length) await this.git(['update-ref', '--stdin'], { input: refs.map((r) => `delete ${r}\n`).join('') })
+      if (refs.length) await this.git(['update-ref', '--stdin'], { input: asLines(refs.map((r) => `delete ${r}`)) })
     }
   }
 
@@ -1942,15 +1946,15 @@ export class GitRepository implements RepoApi {
       const newest = ordered[ordered.length - 1]
       // Uma só consulta (`cat-file --batch-check`, uma linha por caminho) em vez de um processo por arquivo.
       const found = await this.output(['cat-file', '--batch-check'], {
-        input: paths.map((p) => `${newest}:${p}\n`).join('')
+        input: asLines(paths.map((p) => `${newest}:${p}`))
       })
       const answers = found.split('\n')
       const present: string[] = []
       const removed: string[] = []
       paths.forEach((path, i) => ((answers[i] ?? '').endsWith(' missing') ? removed : present).push(path))
       await this.assertCheckout(newest, present)
-      await this.gitPaths(['--literal-pathspecs', 'checkout', newest], present, true)
-      await this.gitPaths(['--literal-pathspecs', 'rm', '-q', '--ignore-unmatch'], removed, false)
+      await this.gitPaths([LITERAL, 'checkout', newest], present, true)
+      await this.gitPaths([LITERAL, 'rm', '-q', '--ignore-unmatch'], removed, false)
     } else {
       // Todos os patches antes do primeiro `apply`: eles podem gravar caminhos que não foram pedidos (os de dentro de um
       // que é pasta no commit), e a recusa tem de vir antes de qualquer gravação.
@@ -2240,7 +2244,9 @@ export class GitRepository implements RepoApi {
   async removeRemoteUrl(name: string, url: string): Promise<void> {
     const { clean, remote } = await this.findRemote(name, url)
     if (!remote.customPush || !remote.pushUrls.includes(clean.url)) throw failure('remotes.urlMissing', { url: clean.url })
-    await this.changePushUrl('--delete', clean.name, clean.url)
+    // O `--delete` lê a URL como expressão regular estendida e sem âncora: sem escapar e ancorar, `C:\...` não casa e
+    // uma URL levaria junto as que começam por ela.
+    await this.changePushUrl('--delete', clean.name, `^${clean.url.replace(/[\\^$.*+?()[\]{}|]/g, '\\$&')}$`)
   }
 
   /** O remote configurado com este nome; `clean` é o nome e a URL já validados. */
@@ -2569,7 +2575,7 @@ export class GitRepository implements RepoApi {
   async restoreFile(sha: string, path: string): Promise<void> {
     assertCommit(sha)
     await this.assertCheckout(sha, [path])
-    await this.git(['--literal-pathspecs', 'checkout', sha, '--', path])
+    await this.git([LITERAL, 'checkout', sha, '--', path])
   }
 
   /**
@@ -2593,11 +2599,9 @@ export class GitRepository implements RepoApi {
     const rev = which === 'this' ? sha : `${sha}^`
     const target = which === 'before' ? (oldPath ?? path) : path
 
-    // `--literal-pathspecs`: um arquivo chamado `*.txt` ou `:(top)x` é só um nome, nunca um padrão do git.
-    const literal = ['--literal-pathspecs']
     let exists: boolean
     try {
-      exists = (await this.output([...literal, 'ls-tree', '-z', '--name-only', rev, '--', target])) !== ''
+      exists = (await this.output([LITERAL, 'ls-tree', '-z', '--name-only', rev, '--', target])) !== ''
     } catch (error) {
       // sha inválido e commit raiz dão o mesmo erro no `ls-tree`; só no segundo caso o sha em si é válido.
       if (which === 'before' && await this.exitsZero(['rev-parse', '--verify', '--quiet', `${sha}^{commit}`]))
@@ -2608,12 +2612,12 @@ export class GitRepository implements RepoApi {
     if (!overwrite) {
       // Renomeado, no "before": o nome antigo vai ser recriado e o novo continua lá; alteração em qualquer um conta.
       const local = target === path ? [target] : [target, path]
-      const stdout = await this.output([...literal, 'status', '--porcelain=v1', '-z', '--', ...local])
+      const stdout = await this.output([LITERAL, 'status', '--porcelain=v1', '-z', '--', ...local])
       if (stdout !== '') return 'dirty'
     }
 
-    if (exists) await this.git([...literal, 'restore', `--source=${rev}`, '--staged', '--worktree', '--', target])
-    else await this.git([...literal, 'rm', '-f', '-q', '--ignore-unmatch', '--', target])
+    if (exists) await this.git([LITERAL, 'restore', `--source=${rev}`, '--staged', '--worktree', '--', target])
+    else await this.git([LITERAL, 'rm', '-f', '-q', '--ignore-unmatch', '--', target])
     return 'restored'
   }
 

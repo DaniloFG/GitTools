@@ -193,3 +193,17 @@ describe('nomes de remoto recusados', () => {
     expect(await t.bare.refs()).toEqual([])
   })
 })
+
+// `set-url --delete` recebe uma expressão regular, não um texto.
+describe('tirar uma URL de envio', () => {
+  it.each(['https://h/a.b+c', 'C:\\Users\\a (1)\\b.c+d'])('tira só %s, mesmo sendo o começo de outra', async (url) => {
+    const t = await createRepo()
+    await t.git('remote', 'add', 'origin', 'https://h/base')
+    await t.repo.addRemoteUrl('origin', url)
+    await t.repo.addRemoteUrl('origin', `${url}d`)
+
+    await t.repo.removeRemoteUrl('origin', url)
+
+    expect((await t.git('config', '--get-all', 'remote.origin.pushurl')).trim().split('\n')).toEqual(['https://h/base', `${url}d`])
+  })
+})

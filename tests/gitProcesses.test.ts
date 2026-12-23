@@ -290,6 +290,9 @@ const FF_CHECK = process.platform === 'win32' ? ['diff'] : []
 /** Processo a mais da conferência de junção antes de trocar de branch ou de um merge comum, também só no Windows. */
 const SWITCH_CHECK = process.platform === 'win32' ? ['diff'] : []
 
+/** Antes de quem faz `reset --hard` por dentro (autostash, `stash`): o que o HEAD tem e o índice não. Só no Windows. */
+const HEAD_CHECK = process.platform === 'win32' ? ['diff'] : []
+
 describe('GitRepository: processos git do checkout de branch remota', () => {
   it('checkout de local: 2; de remota sem local: 4 (no Windows, um diff a mais em cada)', async () => {
     const t = await withRemoteBranches()
@@ -314,18 +317,18 @@ describe('GitRepository: processos git do checkout de branch remota', () => {
     expect((await countGit(() => t.repo.checkout('x'))).processes).toHaveLength(2 + SWITCH_CHECK.length)
   })
 
-  it('merge comum: 1 processo; no Windows, um diff antes', async () => {
+  it('merge comum: 1 processo; no Windows, dois diffs antes', async () => {
     const t = await withRemoteBranches()
     const { result, processes } = await countGit(() => t.repo.merge('origin/x'))
     expect(result.ok).toBe(true)
-    expect(commands(processes)).toEqual([...SWITCH_CHECK, 'merge'])
+    expect(commands(processes)).toEqual([...HEAD_CHECK, ...SWITCH_CHECK, 'merge'])
   })
 
-  it('merge em outra branch: status, checkout e merge; no Windows, um diff antes da troca e outro antes do merge', async () => {
+  it('merge em outra branch: status, checkout e merge; no Windows, um diff antes da troca e dois antes do merge', async () => {
     const t = await withRemoteBranches()
     const { result, processes } = await countGit(() => t.repo.merge('origin/x', 'x'))
     expect(result.ok).toBe(true)
-    expect(commands(processes)).toEqual(['status', ...SWITCH_CHECK, 'checkout', ...SWITCH_CHECK, 'merge'])
+    expect(commands(processes)).toEqual(['status', ...SWITCH_CHECK, 'checkout', ...HEAD_CHECK, ...SWITCH_CHECK, 'merge'])
   })
 
   it('junção no caminho de um arquivo novo: no Windows a troca para no ls-files, sem checkout', async (ctx) => {
@@ -436,6 +439,8 @@ describe('GitRepository: processos git do checkout de branch remota', () => {
 
 /** Processo a mais de quem repete ou desfaz commits: um `log` com o que eles tocam. Só no Windows. */
 const LOG_CHECK = process.platform === 'win32' ? ['log'] : []
+/** Processo a mais de quem grava um caminho de um commit: o `ls-tree` do que há nele. Só no Windows. */
+const TREE_CHECK = process.platform === 'win32' ? ['ls-tree'] : []
 
 describe('GitRepository: processos git das operações que gravam na pasta de trabalho', () => {
   type Repo = Awaited<ReturnType<typeof withRemoteBranches>>
@@ -477,21 +482,21 @@ describe('GitRepository: processos git das operações que gravam na pasta de tr
       expected: ['rev-list', 'status', ...LOG_CHECK, 'cherry-pick']
     },
     {
-      name: 'trazer o arquivo de um commit (versão) não confere com o git',
+      name: 'trazer o arquivo de um commit (versão)',
       run: async (t) => {
         const sha = await shaOf(t, 'origin/x')
         return () => t.repo.cherryPickFiles('main', [sha], ['r.txt'], 'version')
       },
       // O `undefined` é o `git --version`, que diz se o git aceita a lista de caminhos pela entrada padrão.
-      expected: ['rev-list', 'status', 'cat-file', undefined, 'checkout']
+      expected: ['rev-list', 'status', 'cat-file', ...TREE_CHECK, undefined, 'checkout']
     },
     {
-      name: 'restaurar um arquivo não confere com o git',
+      name: 'restaurar um arquivo',
       run: async (t) => {
         const sha = await shaOf(t, 'origin/x')
         return () => t.repo.restoreFile(sha, 'r.txt')
       },
-      expected: ['checkout']
+      expected: [...TREE_CHECK, 'checkout']
     },
     {
       name: 'revert',
@@ -505,7 +510,7 @@ describe('GitRepository: processos git das operações que gravam na pasta de tr
     {
       name: 'rebase',
       run: async (t) => () => t.repo.rebase('x', 'origin/x'),
-      expected: [...SWITCH_CHECK, ...LOG_CHECK, 'rebase']
+      expected: [...HEAD_CHECK, ...SWITCH_CHECK, ...LOG_CHECK, 'rebase']
     },
     {
       name: 'rebase interativo',
@@ -515,7 +520,7 @@ describe('GitRepository: processos git das operações que gravam na pasta de tr
         const sha = await shaOf(t, 'HEAD')
         return () => t.repo.interactiveRebase(base, [{ sha, action: 'pick' }])
       },
-      expected: ['rev-parse', ...SWITCH_CHECK, ...LOG_CHECK, 'rebase']
+      expected: ['rev-parse', ...HEAD_CHECK, ...SWITCH_CHECK, ...LOG_CHECK, 'rebase']
     },
     {
       name: 'stash apply com arquivo não rastreado',
@@ -536,14 +541,22 @@ describe('GitRepository: processos git das operações que gravam na pasta de tr
       expected: [...LOG_CHECK, 'stash']
     },
     {
+      name: 'stash',
+      run: async (t) => {
+        t.write('a.txt', 'mudado\n')
+        return () => t.repo.stash()
+      },
+      expected: [...HEAD_CHECK, 'stash']
+    },
+    {
       name: 'pull',
       run: async (t) => {
         await t.git('checkout', '-q', 'x')
         await t.git('branch', '-q', '-u', 'origin/x')
         return () => t.repo.pull()
       },
-      // No Windows: o `fetch`, o que o destino tem de novo e o que os commits locais tocam.
-      expected: [...(process.platform === 'win32' ? ['fetch', 'diff', 'log'] : []), 'pull']
+      // No Windows: o `fetch`, o que o HEAD tem e o índice não, o que o destino tem de novo e o que os commits locais tocam.
+      expected: [...(process.platform === 'win32' ? ['fetch', 'diff', 'diff', 'log'] : []), 'pull']
     }
   ]
 
@@ -552,5 +565,7 @@ describe('GitRepository: processos git das operações que gravam na pasta de tr
     const operation = await run(t)
     const { processes } = await countGit(operation)
     expect(commands(processes)).toEqual(expected)
+    // Sem o `--no-all`, o `fetch.all` mudaria o que o `FETCH_HEAD` aponta.
+    for (const args of processes) if (args[0] === 'fetch') expect(args).toEqual(['fetch', '--no-all'])
   })
 })
