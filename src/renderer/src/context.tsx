@@ -116,8 +116,8 @@ export interface AppActions {
   /** Abre o editor de conflitos lado a lado para um arquivo. */
   openConflict(path: string): void
   openCompare(request: CompareRequest): void
-  /** Abre blame e histórico de um arquivo na tela Files; com `destino` "editor", o editor embutido. */
-  openFileView(path: string, destino?: 'editor'): void
+  /** Abre um arquivo na tela Files: com `destino`, só aquele painel volta; sem ele, o blame e o histórico. */
+  openFileView(path: string, destino?: 'editor' | 'blame' | 'history'): void
   /** Abre o rebase interativo a partir de um commit (inclusive). */
   openRebase(sha: string): void
   /** Abre um arquivo (ou o repositório inteiro, sem caminho) no editor escolhido nas configurações. */

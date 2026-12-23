@@ -1291,7 +1291,7 @@ function RepoView({ repo, several, workspace, settings, onSummary, notify, appMo
       },
       openFileView: (path, destino) => {
         setFilePath(path)
-        if (destino === 'editor') setView('files', 'files.editor')
+        if (destino) setView('files', `files.${destino}`)
         else setView('files', 'files.history', 'files.blame')
       },
       openRebase: (sha) => setRebaseFrom(sha),

@@ -38,7 +38,8 @@ export default {
     try {
       // Parte do arranjo padrão: o que um cenário anterior tenha deixado gravado não vale aqui.
       await apagarDock()
-      await app.repoNovo({ wip: false, nome: 'layout-por-tela-e2e' })
+      // Com alterações pendentes: o último passo precisa de um arquivo rastreado na lista de Changes.
+      await app.repoNovo({ wip: true, nome: 'layout-por-tela-e2e' })
 
       await history()
       await fechar('commit.diff')
@@ -86,6 +87,15 @@ export default {
       await expect.visivel(aba('history'), 1)
       await changes()
       await ausente('changes.diff', 'depois do atalho de pesquisa')
+
+      // Pedir só o histórico de um arquivo não reabre o Blame fechado.
+      await files()
+      await fechar('files.blame')
+      await changes()
+      await page.locator('[data-slot^="changes."] .file-item', { hasText: 'cart.js' }).first().click({ button: 'right' })
+      await page.locator('.context-menu button').filter({ hasText: 'File history' }).click()
+      await aFrente('files.history', 'pedir o histórico do arquivo')
+      await ausente('files.blame', 'depois de pedir só o histórico')
     } finally {
       // O arranjo é do navegador e o app é o mesmo para todos os cenários. Falha na limpeza não esconde a do cenário.
       await apagarDock().catch(() => undefined)

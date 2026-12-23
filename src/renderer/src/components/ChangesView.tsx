@@ -14,8 +14,8 @@ import { copyText } from '../copy'
 import { t } from '../i18n'
 import { useLayout } from '../layout'
 import { useDrop } from '../useDrop'
-import { revealView } from '../dockStore'
-import { SCREEN_VIEWS, type ViewId } from '../dock'
+import { revealView, updateDock } from '../dockStore'
+import { activateView, SCREEN_VIEWS, type ViewId } from '../dock'
 import { PaneSlot } from '../slots'
 import { CommitBox } from './CommitBox'
 import { DiffView, useFullFile } from './DiffView'
@@ -221,9 +221,10 @@ export function ChangesView() {
   const chooseMode = (next: ChangesMode) => {
     setPickedUnstaged(new Set())
     setMode(next === 'stage' ? undefined : next)
-    // Só as listas do modo novo voltam: os outros painéis ficam como o usuário os deixou.
+    // Só as listas do modo novo voltam: os outros painéis ficam como o usuário os deixou. Com `activateView`, e não
+    // `revealView`: este menu também aparece onde as listas foram fixadas, e ali a troca não pode fixar mais nenhuma.
     const lists: ViewId[] = next === 'check' ? ['changes.files'] : ['changes.unstaged', 'changes.staged']
-    lists.forEach(revealView)
+    updateDock((s) => lists.reduce(activateView, s))
   }
   const modes: { id: ChangesMode; label: string; help: string }[] = [
     { id: 'stage', label: t('changes.mode.stage'), help: t('changes.mode.stageHelp') },
@@ -241,8 +242,8 @@ export function ChangesView() {
     showMenu(ev, [
       ...(history
         ? [
-            { label: t('changes.menu.blame'), onClick: () => { openFileView(path); revealView('files.blame') } },
-            { label: t('changes.menu.history'), onClick: () => { openFileView(path); revealView('files.history') } },
+            { label: t('changes.menu.blame'), onClick: () => openFileView(path, 'blame') },
+            { label: t('changes.menu.history'), onClick: () => openFileView(path, 'history') },
             'separator' as const
           ]
         : []),
