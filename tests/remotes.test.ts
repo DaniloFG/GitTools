@@ -4,7 +4,7 @@ import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
-import { runGit } from '../src/core/exec'
+import { onGitCommand, runGit } from '../src/core/exec'
 import { t as translate } from '../src/shared/i18n'
 import { createRepo } from './helpers'
 
@@ -103,6 +103,49 @@ describe('remoto com barra no nome', () => {
     expect(await t.repo.addRemote('a/b.c/d-e_f', second.dir, true)).toBe('a/b.c/d-e_f')
     expect(await t.names()).toEqual(['a/b.c/d-e_f', 'my/remote'])
     expect(await t.config('remote.a/b.c/d-e_f.url')).toEqual([second.dir])
+  })
+})
+
+/** Comandos que terminaram enquanto `action` rodava, como o Git Log do app e o roteiro e2e os recebem. */
+async function finished<T>(action: () => Promise<T>) {
+  const commands: { args: string; exitCode: number; failed: boolean }[] = []
+  const stop = onGitCommand((entry) => {
+    if (entry.exitCode !== undefined) commands.push({ args: entry.args.join(' '), exitCode: entry.exitCode, failed: !!entry.failed })
+  })
+  try {
+    return { result: await action(), commands }
+  } finally {
+    stop()
+  }
+}
+
+describe('remotes() sem URL de envio própria', () => {
+  it('não é erro: todo comando sai com 0 e a resposta é a mesma', async () => {
+    const t = await withSlashRemote()
+    const url = t.bare.dir
+    const { result, commands } = await finished(() => t.repo.remotes())
+    expect(result).toEqual([{ name: 'my/remote', fetchUrl: url, pushUrl: url, pushUrls: [url], customPush: false }])
+    expect(commands).toHaveLength(2)
+    expect(commands.filter((c) => c.failed || c.exitCode !== 0)).toEqual([])
+  })
+
+  it('com um remoto que tem URL de envio e outro que não tem, só o primeiro é `customPush`', async () => {
+    const t = await withSlashRemote()
+    await t.git('remote', 'add', 'origin', t.bare.dir)
+    await t.git('config', 'remote.origin.pushurl', t.bare.dir)
+    const { result, commands } = await finished(() => t.repo.remotes())
+    expect(result.map((r) => [r.name, r.customPush])).toEqual([
+      ['my/remote', false],
+      ['origin', true]
+    ])
+    expect(commands.filter((c) => c.failed || c.exitCode !== 0)).toEqual([])
+  })
+
+  it('sem remoto nenhum, a lista sai vazia e nada é marcado como falha', async () => {
+    const t = await createRepo()
+    const { result, commands } = await finished(() => t.repo.remotes())
+    expect(result).toEqual([])
+    expect(commands.filter((c) => c.failed)).toEqual([])
   })
 })
 

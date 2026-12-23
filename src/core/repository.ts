@@ -2003,7 +2003,9 @@ export class GitRepository implements RepoApi {
     }
     // Quais remotes têm URL de envio própria (sem ela, o git mostra a URL de baixar como a de enviar).
     const custom = new Set<string>()
-    const configured = await this.git(['config', '--get-regexp', '^remote\\..*\\.pushurl$']).catch(() => ({ stdout: '' }))
+    // A `url`, que todo remoto tem, entra na consulta só para ela sair com 0 quando não há `pushurl`: sair com 1 conta
+    // como comando com erro no roteiro de ponta a ponta. O código 1 fica aceito para o repositório sem remoto.
+    const configured = await this.git(['config', '--get-regexp', '^remote\\..*\\.(push)?url$'], { okExitCodes: [0, 1] }).catch(() => ({ stdout: '' }))
     for (const line of configured.stdout.split('\n')) {
       const key = /^remote\.(.+)\.pushurl\s/i.exec(line)
       if (key) custom.add(key[1])
