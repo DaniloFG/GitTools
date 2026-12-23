@@ -85,6 +85,10 @@ export interface RepoApi {
 
   // Branches
   checkout(ref: string): Promise<void>
+  /** Commits que só `a` tem (`ahead`) e que só `b` tem (`behind`). */
+  aheadBehind(a: string, b: string): Promise<{ ahead: number; behind: number }>
+  /** Troca para a local de `ref` (`remoto/x`), se preciso, e junta a ela o que o remoto tem agora. */
+  checkoutAndUpdate(ref: string, mode: 'ff' | 'merge'): Promise<OperationResult>
   createBranch(name: string, startPoint?: string, checkout?: boolean): Promise<void>
   deleteBranch(name: string, force?: boolean): Promise<void>
   deleteRemoteBranch(remote: string, name: string): Promise<void>
@@ -197,6 +201,8 @@ export const REPO_METHODS: readonly RepoMethod[] = [
   'commit',
   'rewordHead',
   'checkout',
+  'aheadBehind',
+  'checkoutAndUpdate',
   'createBranch',
   'deleteBranch',
   'deleteRemoteBranch',

@@ -384,6 +384,13 @@ export const es: Messages = {
     }
   },
   actions: {
+    switchBranch: {
+      distance: '{local}: {ahead} por delante y {behind} por detrás de {ref}.',
+      ahead: { one: '{local} está {count} commit por delante de {ref}.', other: '{local} está {count} commits por delante de {ref}.' },
+      switchPull: 'Cambiar y actualizar (pull)',
+      switchOnly: 'Solo cambiar',
+      pull: 'Actualizar (pull)'
+    },
     editMessage: {
       title: 'Editar el mensaje del último commit',
       subject: 'Título',
@@ -1080,6 +1087,12 @@ export const es: Messages = {
     reverted: 'Commit {sha} revertido.',
     fetchDone: 'Fetch completado.',
     pullDone: 'Pull completado.',
+    overwritten: 'Estos archivos se sobrescribirían. Haz commit, stash o muévelos antes:\n{files}',
+    otherFiles: { one: 'y {count} más', other: 'y {count} más' },
+    branchInWorktree: 'La rama ya está abierta en el worktree {path}',
+    notFastForward: 'No se puede avanzar rápido: las ramas han divergido.',
+    stayedOn: 'No se pudo volver: te quedaste en la rama {branch}.',
+    operationPending: 'Termina o aborta la operación en curso antes de actualizar.',
     pushNeedsBranch: 'Haz checkout de una rama para hacer push.',
     noRemotes: 'Este repositorio no tiene remotos configurados.',
     pushDone: 'Push completado.',
