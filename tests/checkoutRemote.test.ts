@@ -733,12 +733,6 @@ describe('junção no caminho de um arquivo novo (troca e merge comum)', () => {
     expect(lstatSync(join(t.dir, link)).isSymbolicLink()).toBe(true)
   }
 
-  /** Arquivo novo na `x`, com a `main` à frente por outro arquivo quando `diverged`. */
-  const newInX = (diverged: boolean) => async (t: Remote) => {
-    await t.commitLocal({ 'cache/item.txt': 'da x\n' })
-    if (diverged) await t.commit('só na main', { 'main.txt': 'm\n' })
-  }
-
   const refused: (Parameters<typeof withJunction>[1] & { name: string; run: (t: Remote) => Promise<unknown> })[] = [
     { name: 'checkout de uma branch local', run: (t) => t.repo.checkout('x') },
     { name: 'checkout com um arquivo de mesmo nome do lado de fora', content: 'meu\n', run: (t) => t.repo.checkout('x') },
@@ -771,7 +765,14 @@ describe('junção no caminho de um arquivo novo (troca e merge comum)', () => {
       run: (t: Remote) => t.repo.checkoutAndUpdate('origin/x', mode)
     })),
     { name: 'merge em avanço rápido', run: (t) => t.repo.merge('x') },
-    { name: 'merge com a main divergida', arrange: newInX(true), run: (t) => t.repo.merge('x') },
+    {
+      name: 'merge com a main divergida',
+      arrange: async (t) => {
+        await t.commitLocal({ 'cache/item.txt': 'da x\n' })
+        await t.commit('só na main', { 'main.txt': 'm\n' })
+      },
+      run: (t) => t.repo.merge('x')
+    },
     { name: 'merge sem avanço rápido', run: (t) => t.repo.merge('x', undefined, true) },
     { name: 'merge em outra branch, em que a troca é quem gravaria', run: (t) => t.repo.merge('main', 'x') },
     {
@@ -869,10 +870,15 @@ describe('junção no caminho de um arquivo novo (troca e merge comum)', () => {
     const message = await messageOf(t.repo.checkoutAndUpdate('origin/x', 'ff'))
 
     expect(workingFiles(outside)).toEqual({ 'um.txt': '1\n' })
-    expect(await t.current()).toBe('main')
+    expect(message).toContain('a.txt')
     if (process.platform === 'win32') {
-      expect(message).toContain('a.txt')
+      expect(await t.current()).toBe('main')
       expect((await t.git('status', '--porcelain')).trimEnd()).toBe(' M a.txt')
+    } else {
+      // Aqui o link é um arquivo não rastreado no lugar da pasta: o próprio git recusa a volta, e a mensagem avisa.
+      expect(message).toContain('Não foi possível voltar: você ficou na branch x.')
+      expect(await t.current()).toBe('x')
+      expect(lstatSync(join(t.dir, 'd')).isSymbolicLink()).toBe(true)
     }
   })
 
