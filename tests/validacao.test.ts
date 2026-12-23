@@ -96,6 +96,9 @@ describe('relatório', () => {
     const passou = Array.from({ length: 30 }, (_, i) => `OK    c${i}`)
     const log = ['FALHA longe: não chegou a: x', ' FAIL  tests/a.test.ts > caso', ...passou, 'FALHA perto: y', 'e2e: 2 falha(s) de 33'].join('\n')
     expect(linhasDeFalha(log, 15)).toBe('FALHA longe: não chegou a: x\n FAIL  tests/a.test.ts > caso')
+    // No CI o vitest escreve com cor mesmo em arquivo.
+    const cor = `\x1b[41m\x1b[1m FAIL \x1b[22m\x1b[49m tests/b.test.ts > caso`
+    expect(linhasDeFalha([cor, ...passou].join('\n'), 15)).toBe(cor)
     expect(linhasDeFalha(passou.join('\n'), 15)).toBe('')
     const muitas = Array.from({ length: 200 }, (_, i) => `FALHA c${i}: z`).join('\n')
     expect(linhasDeFalha(muitas, 15).split('\n')).toHaveLength(50)
