@@ -384,6 +384,13 @@ export const en: Messages = {
     }
   },
   actions: {
+    switchBranch: {
+      distance: '{local}: {ahead} ahead of and {behind} behind {ref}.',
+      ahead: { one: '{local} is {count} commit ahead of {ref}.', other: '{local} is {count} commits ahead of {ref}.' },
+      switchPull: 'Switch and update (pull)',
+      switchOnly: 'Only switch',
+      pull: 'Update (pull)'
+    },
     editMessage: {
       title: 'Edit the last commit message',
       subject: 'Subject',
@@ -1080,6 +1087,12 @@ export const en: Messages = {
     reverted: 'Commit {sha} reverted.',
     fetchDone: 'Fetch completed.',
     pullDone: 'Pull completed.',
+    overwritten: 'These files would be overwritten. Commit, stash or move them first:\n{files}',
+    otherFiles: { one: 'and {count} other', other: 'and {count} others' },
+    branchInWorktree: 'The branch is already open in the worktree {path}',
+    notFastForward: 'Cannot fast-forward: the branches have diverged.',
+    stayedOn: 'Could not switch back: you stayed on branch {branch}.',
+    operationPending: 'Finish or abort the operation in progress before updating.',
     pushNeedsBranch: 'Check out a branch to push.',
     noRemotes: 'This repository has no remotes configured.',
     pushDone: 'Push completed.',

@@ -377,6 +377,13 @@ export const zhCN: Messages = {
     }
   },
   actions: {
+    switchBranch: {
+      distance: '{local}：比 {ref} 超前 {ahead}，落后 {behind}。',
+      ahead: { other: '{local} 比 {ref} 超前 {count} 个提交。' },
+      switchPull: '切换并更新（pull）',
+      switchOnly: '仅切换',
+      pull: '更新（pull）'
+    },
     editMessage: {
       title: '编辑最后一次提交的信息',
       subject: '标题',
@@ -1046,6 +1053,12 @@ export const zhCN: Messages = {
     reverted: '已还原提交 {sha}。',
     fetchDone: '获取完成。',
     pullDone: '拉取完成。',
+    overwritten: '这些文件将被覆盖。请先提交、贮藏或移走它们：\n{files}',
+    otherFiles: { other: '另有 {count} 个' },
+    branchInWorktree: '该分支已在工作树 {path} 中打开',
+    notFastForward: '无法快进：分支已分叉。',
+    stayedOn: '无法切换回去：你停留在分支 {branch}。',
+    operationPending: '请先完成或中止正在进行的操作，再更新。',
     pushNeedsBranch: '请先检出一个分支再推送。',
     noRemotes: '此仓库没有配置远程仓库。',
     pushDone: '推送完成。',
