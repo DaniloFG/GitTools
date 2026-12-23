@@ -89,6 +89,14 @@ describe('leitura com branch e tag de mesmo nome', () => {
     expect((await t.repo.log({ all: true })).find((c) => c.sha === t.branchSha)?.refs).toContain('HEAD -> x')
   })
 
+  it('com core.warnAmbiguousRefs=false na configuração, branches, refs e tags saem iguais', async () => {
+    const t = await withHomonym()
+    const read = async () => ({ branches: await t.repo.branches(), refs: await t.repo.refs(), tags: await t.repo.tags() })
+    const before = await read()
+    await t.git('config', 'core.warnAmbiguousRefs', 'false')
+    expect(await read()).toEqual(before)
+  })
+
   it('o upstream é o nome da branch acompanhada, também quando ela é local ou sumiu', async () => {
     const t = await withHomonymAndRemote()
     await t.git('push', '-q', '-u', 'origin', 'refs/heads/x')
