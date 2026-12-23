@@ -371,7 +371,8 @@ conflito) abrem o menu certo. Layouts salvos antes dessa organização mantêm p
   abas ele some e os vizinhos ocupam o espaço.
 - **Telas**: os menus da barra de menus (e `Ctrl+1` … `Ctrl+4`) mostram só os painéis de cada tela. Clicar
   num arquivo ou commit mostra o painel do diff dentro do menu em que você está, mesmo que ele estivesse
-  escondido ou atrás de outra aba.
+  escondido ou atrás de outra aba. Trocar de tela mantém os painéis que você ocultou e a aba escolhida em cada
+  tela; um painel oculto volta pelo ▦ Painéis ou por uma ação que aponta para ele.
 - **Botão direito numa aba**: *Separar para o lado* (esquerda, direita, em cima, embaixo), *Encaixar na
   borda da janela*, *Ocultar este painel* e *Restaurar layout padrão* — os mesmos movimentos do arrastar,
   para quem prefere o menu.

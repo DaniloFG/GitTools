@@ -2,7 +2,7 @@
 // funções servem a quem está fora do React (atalhos, ações) e a quem precisa do estado atual.
 
 import { useSyncExternalStore } from 'react'
-import { parseDock, revealIn, showScreen, toggleScreenIn, type DockState, type ScreenId, type ViewId } from './dock'
+import { parseDock, revealIn, toggleScreenIn, type DockState, type ScreenId, type ViewId } from './dock'
 import { readLayout, useLayout, writeLayout } from './layout'
 
 const KEY = 'dock'
@@ -98,7 +98,7 @@ export function forgetScreen(root: string) {
 
 /**
  * Menu do topo da aba ativa. O segundo item só troca a tela, sem mexer no arranjo (como o setter de antes, que
- * gravava só o menu); quem abre um menu com painéis chama `openScreen`.
+ * gravava só o menu); quem abre um menu apontando um painel chama `openScreen`.
  */
 export function useScreen(): [ScreenId, (next: ScreenId) => void] {
   const screen = useSyncExternalStore(subscribeScreen, readScreen)
@@ -106,19 +106,17 @@ export function useScreen(): [ScreenId, (next: ScreenId) => void] {
 }
 
 /**
- * Abre um menu do topo: passa a ser a tela de agora e traz os painéis dele (os disponíveis). É a única troca de
- * menu; os painéis de outra tela não entram sozinhos (só se o usuário os fixou ali).
+ * Abre um menu do topo. Trocar de menu não mexe no arranjo: o que o usuário escondeu continua escondido e cada grupo
+ * mostra a aba escolhida naquela tela (ver `effectiveActive`). `reveal` são os painéis para os quais a ação aponta:
+ * só eles voltam e passam à frente, numa gravação só; sem alvo, nada é gravado.
  */
-export function openScreen(screen: ScreenId, available?: (view: ViewId) => boolean) {
+export function openScreen(screen: ScreenId, ...reveal: ViewId[]) {
   writeScreen(screen)
-  updateDock((s) => showScreen(s, screen, available))
+  if (reveal.length) updateDock((s) => reveal.reduce((next, view) => revealIn(next, view, screen), s))
 }
 
 /** Mostra o painel na tela aberta (e a aba dele, se estava escondido ou atrás de outra). */
 export const revealView = (view: ViewId) => updateDock((s) => revealIn(s, view, readScreen()))
-
-/** Traz os painéis de uma tela, sem trocar de menu (ex.: a visão de Alterações mudou). */
-export const revealScreen = (screen: ScreenId, available?: (view: ViewId) => boolean) => updateDock((s) => showScreen(s, screen, available))
 
 /** Mostra ou esconde os painéis de uma tela (ex.: a barra de Branches) dentro do menu aberto. */
 export const toggleScreenShown = (screen: ScreenId) => updateDock((s) => toggleScreenIn(s, screen, readScreen()))
