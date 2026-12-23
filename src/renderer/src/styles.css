@@ -855,6 +855,10 @@ body.resizing * {
   flex-shrink: 1;
   min-width: 0;
 }
+/* O respiro lateral não encolhe: com fonte larga, o das remotas (6 px) tomava o lugar do nome da branch atual. */
+.commit-main > .ref-group > .ref + .ref {
+  padding-inline: 4px;
+}
 .commit-main > .ref-more,
 .commit-main > .ref-head {
   flex-shrink: 0;
