@@ -1,6 +1,7 @@
 // No Windows o git trata a junção como pasta comum e grava o arquivo novo através dela, fora do repositório. A troca
 // de branch e o merge comum já recusam (`checkoutRemote.test.ts`); aqui estão as outras operações que escrevem na
-// pasta de trabalho. Fora do Windows o git vê um link e nunca grava através dele: a recusa só é exigida no win32.
+// pasta de trabalho. Fora do Windows o git vê um link e não grava através dele, com uma exceção, o `apply --3way` (trazer
+// alterações ou linhas): a pasta externa intacta vale em todo sistema, e a mensagem da recusa só é exigida no win32.
 import { existsSync, lstatSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { describe, expect, it, type TestContext } from 'vitest'

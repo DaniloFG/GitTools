@@ -1128,6 +1128,7 @@ export class GitRepository implements RepoApi {
     const reverse = action === 'unstage' || action === 'discard'
     const patch = buildPartialPatch(file, lines, reverse)
     if (!patch) throw failure('core.noLinesSelected')
+    if (action === 'apply') await this.assertNotThroughLink([file.path])
     const args = ['apply', '--whitespace=nowarn']
     if (action === 'stage' || action === 'unstage') args.push('--cached')
     if (reverse) args.push('-R')
@@ -1391,6 +1392,17 @@ export class GitRepository implements RepoApi {
       }
     }
     if (loose.length > 0) throw overwriteRefusal([...loose].sort())
+  }
+
+  /**
+   * Antes de um `git apply --3way`: em todo sistema ele grava através de um link que o índice não conhece, para fora do
+   * repositório (sem `--3way` o próprio git recusa). Fora do Windows basta o disco, sem processo: qualquer link numa
+   * pasta-mãe recusa. No lugar do próprio arquivo ele é trocado, e não seguido.
+   */
+  private async assertNotThroughLink(paths: readonly string[]): Promise<void> {
+    const { links } = await this.entriesOnDisk(paths)
+    const blocked = process.platform === 'win32' ? (await this.looseLinks(links, [])).loose : links.filter((link) => !paths.includes(link))
+    if (blocked.length > 0) throw overwriteRefusal(blocked)
   }
 
   /**
@@ -1858,6 +1870,7 @@ export class GitRepository implements RepoApi {
       await this.gitPaths(['checkout', newest], present, true)
       await this.gitPaths(['rm', '-q', '--ignore-unmatch'], removed, false)
     } else {
+      await this.assertNotThroughLink(paths)
       for (const [i, sha] of ordered.entries()) {
         const base = parents.get(sha)?.[0] ?? (await this.emptyTree())
         const patch = await this.patchForPaths(base, sha, paths)
