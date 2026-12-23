@@ -232,7 +232,7 @@ export const en: Messages = {
       partialTag: 'partial'
     },
     scope: { all: 'All branches', head: 'Current branch', ref: 'Branch: {ref}', refs: { one: '1 checked branch', other: '{count} checked branches' } },
-    badge: { remote: 'Remote branch', local: 'Local branch — drag it or drop items here' },
+    badge: { remote: 'Remote branch', local: 'Local branch — drag it or drop items here', more: 'and {count} more' },
     search: {
       placeholder: 'Search branch, message, author, date, time or hash…',
       help: 'Filters the history by branch or tag name, message, author, date or time (e.g. 10/21/2026, 2026-10-21, 14:30) or the start of the hash. Enter goes to the first result; Esc clears.',

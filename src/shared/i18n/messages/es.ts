@@ -232,7 +232,7 @@ export const es: Messages = {
       partialTag: 'parcial'
     },
     scope: { all: 'Todas las ramas', head: 'Rama actual', ref: 'Rama: {ref}', refs: { one: '1 rama marcada', other: '{count} ramas marcadas' } },
-    badge: { remote: 'Rama remota', local: 'Rama local — arrástrala o suelta elementos aquí' },
+    badge: { remote: 'Rama remota', local: 'Rama local — arrástrala o suelta elementos aquí', more: 'y {count} más' },
     search: {
       placeholder: 'Buscar rama, mensaje, autor, fecha, hora o hash…',
       help: 'Filtra el historial por nombre de rama o etiqueta, mensaje, autor, fecha u hora (p. ej.: 21/10/2026, 2026-10-21, 14:30) o el inicio del hash. Enter va al primer resultado; Esc limpia.',
