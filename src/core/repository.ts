@@ -719,7 +719,9 @@ export class GitRepository implements RepoApi {
    * lote (sem ele, o lote que só tivesse um dos dois lados sairia como remoção ou criação).
    */
   private async patchForPaths(base: string, sha: string, paths: string[]): Promise<string> {
-    const results = await this.gitInBatches([...DIFF_ARGS, '--binary', '--no-renames', base, sha, '--'], paths)
+    // Literal: um nome com `[` ou `*` não pode trazer outro arquivo junto.
+    const prefix = ['--literal-pathspecs', ...DIFF_ARGS, '--binary', '--no-renames', base, sha, '--']
+    const results = await this.gitInBatches(prefix, paths)
     return results.map((r) => r.stdout).join('')
   }
 
@@ -1409,13 +1411,19 @@ export class GitRepository implements RepoApi {
   /**
    * Recusa por caminhos já conhecidos. Antes de um `git apply --3way` vale em todo sistema: ele grava através de um link
    * que o índice não conhece, para fora do repositório (sem `--3way` o próprio git recusa). Fora do Windows basta o
-   * disco, sem processo: qualquer link numa pasta-mãe recusa. No lugar do próprio arquivo ele é trocado, e não seguido.
+   * disco, sem processo: recusa o link por dentro do qual algum caminho passa. No lugar do próprio arquivo ele é trocado,
+   * e não seguido.
    * As outras operações só chamam no Windows, onde só a junção solta recusa. Com `merged`, o outro lado de um merge, só
    * conta o que ele mexeu desde a base.
    */
   private async assertNotThroughLink(paths: readonly string[], merged?: string): Promise<void> {
-    const { links } = await this.entriesOnDisk(paths)
-    let blocked = onWindows() ? (await this.looseLinks(links, [])).loose : links.filter((link) => !paths.includes(link))
+    const { links } = await this.entriesOnDisk([...new Set(paths)])
+    let blocked: string[]
+    if (onWindows()) blocked = (await this.looseLinks(links, [])).loose
+    else {
+      const crossed = new Set(paths.flatMap((path) => withParents(path).slice(0, -1)))
+      blocked = links.filter((link) => crossed.has(link))
+    }
     if (merged) {
       // Sem link solto a lista é vazia e nenhum processo sai.
       const changes = await this.changedSinceBase(merged, blocked)
@@ -1430,13 +1438,43 @@ export class GitRepository implements RepoApi {
   /**
    * Antes de uma operação que repete ou desfaz commits, só no Windows: o que eles tocam não pode passar por junção solta.
    * Conta toda mexida, não só arquivo novo, porque o conflito de modificar e apagar e o arquivo que nasce e morre nos
-   * passos também vão para o disco. Num intervalo, os merges ficam de fora e todos os lados são percorridos, como no
-   * rebase; numa lista, o merge conta contra o primeiro pai, como no `-m 1`. Um processo.
+   * passos também vão para o disco. Numa lista, o merge conta contra o primeiro pai, como no `-m 1`. Num intervalo, contra
+   * todos: o rebase que recria merges volta a árvores antigas que só essa diferença mostra (o preço é recusar a mais, e só
+   * com junção solta no caminho). Um processo.
    */
   private async assertLog(revs: string[], range = false): Promise<void> {
-    const args = [...TOUCHED_ARGS, ...(range ? ['--no-merges'] : ['-m', '--first-parent', '--no-walk'])]
+    if (!onWindows()) return
+    const args = [...TOUCHED_ARGS, '-m', ...(range ? [] : ['--first-parent', '--no-walk'])]
     const stdout = await this.output(args, { input: revs.join('\n') })
-    await this.assertNotThroughLink([...new Set(nulFields(stdout))])
+    await this.assertNotThroughLink(nulFields(stdout))
+  }
+
+  /** Antes de repetir commits sobre `onto` (null: desde a raiz): a árvore do destino e o que eles tocam. */
+  private async assertReplay(onto: string | null, revs: string[], range?: boolean): Promise<void> {
+    if (onto) await this.assertNoLooseLinks(onto, 'tree')
+    await this.assertLog(revs, range)
+  }
+
+  /**
+   * Só no Windows: o `reset --hard`, o pedido e o que o autostash e o `stash` fazem por dentro, recria o que `commit` tem e
+   * o índice não, mesmo o que foi só tirado dele. Sem commit no HEAD ou com sha inválido não recusa: o git dá a mensagem.
+   */
+  private async assertReset(commit: string): Promise<void> {
+    if (!onWindows()) return
+    let paths: string[]
+    try {
+      paths = await this.addedPaths([commit], ['--cached', '-R'])
+    } catch (error) {
+      if (error instanceof GitError) return
+      throw error
+    }
+    await this.assertNotThroughLink(paths)
+  }
+
+  /** Só no Windows: o caminho pedido pode ser pasta no commit, e o git grava tudo o que há dentro. Um processo. */
+  private async assertCheckout(sha: string, paths: readonly string[]): Promise<void> {
+    if (!onWindows()) return
+    await this.assertNotThroughLink(splitNul(await this.gitInBatches(['ls-tree', '-r', '-z', '--name-only', sha, '--'], paths)))
   }
 
   /**
@@ -1617,6 +1655,7 @@ export class GitRepository implements RepoApi {
     // Fora do `try`: a recusa não muda nada, e o `conflictResult` pagaria um `status` à toa. Limite conhecido: se a local
     // renomeou uma pasta, o git pode levar o arquivo novo do outro lado para a pasta renomeada (merge.directoryRenames),
     // caminho que a conferência não vê. Não desligamos porque mudaria o resultado do merge comum.
+    await this.assertReset('HEAD')
     await this.assertNoLooseLinks(ref, 'merge')
     return this.runOperation(['merge', '--no-edit', ...(noFastForward ? ['--no-ff'] : []), ref], () => t('core.mergeDone', { ref }))
   }
@@ -1624,10 +1663,8 @@ export class GitRepository implements RepoApi {
   async rebase(branch: string, onto: string): Promise<OperationResult> {
     assertRef(branch, 'branch')
     assertRef(onto)
-    if (onWindows()) {
-      await this.assertNoLooseLinks(onto, 'tree')
-      await this.assertLog([`${onto}..${branchRef(branch)}`], true)
-    }
+    await this.assertReset('HEAD')
+    await this.assertReplay(onto, [`${onto}..${branchRef(branch)}`], true)
     return this.runOperation(['rebase', onto, branch], () => t('core.rebaseDone', { branch, onto }))
   }
 
@@ -1761,7 +1798,7 @@ export class GitRepository implements RepoApi {
     if (!shas.length) throw failure('core.selectCommit')
     const { ordered, parents } = await this.orderCommits(shas)
     await this.ensureOnBranch(target)
-    if (onWindows()) await this.assertLog(ordered)
+    await this.assertLog(ordered)
     const hasMerge = ordered.some((s) => (parents.get(s)?.length ?? 0) > 1)
     const args = ['cherry-pick']
     if (options.recordOrigin) args.push('-x')
@@ -1911,14 +1948,19 @@ export class GitRepository implements RepoApi {
       const present: string[] = []
       const removed: string[] = []
       paths.forEach((path, i) => ((answers[i] ?? '').endsWith(' missing') ? removed : present).push(path))
-      if (onWindows()) await this.assertNotThroughLink(present)
-      await this.gitPaths(['checkout', newest], present, true)
-      await this.gitPaths(['rm', '-q', '--ignore-unmatch'], removed, false)
+      await this.assertCheckout(newest, present)
+      await this.gitPaths(['--literal-pathspecs', 'checkout', newest], present, true)
+      await this.gitPaths(['--literal-pathspecs', 'rm', '-q', '--ignore-unmatch'], removed, false)
     } else {
-      await this.assertNotThroughLink(paths)
+      // Todos os patches antes do primeiro `apply`: eles podem gravar caminhos que não foram pedidos (os de dentro de um
+      // que é pasta no commit), e a recusa tem de vir antes de qualquer gravação.
+      const patches: string[] = []
+      for (const sha of ordered) {
+        patches.push(await this.patchForPaths(parents.get(sha)?.[0] ?? (await this.emptyTree()), sha, paths))
+      }
+      await this.assertNotThroughLink(patches.flatMap((patch) => parseDiff(patch).map((file) => file.path)))
       for (const [i, sha] of ordered.entries()) {
-        const base = parents.get(sha)?.[0] ?? (await this.emptyTree())
-        const patch = await this.patchForPaths(base, sha, paths)
+        const patch = patches[i]
         if (!patch.trim()) continue
         try {
           await this.git(['apply', '--3way', '--whitespace=nowarn', '-'], { input: patch })
@@ -2105,14 +2147,13 @@ export class GitRepository implements RepoApi {
   async revertCommit(sha: string): Promise<OperationResult> {
     const { parents } = await this.orderCommits([sha])
     const isMerge = ([...parents.values()][0]?.length ?? 0) > 1
-    if (onWindows()) await this.assertLog([sha])
+    await this.assertLog([sha])
     return this.runOperation(['revert', '--no-edit', ...(isMerge ? ['-m', '1'] : []), sha], () => t('core.reverted', { sha: sha.slice(0, 8) }))
   }
 
   async resetTo(sha: string, mode: 'soft' | 'mixed' | 'hard'): Promise<void> {
     assertCommit(sha)
-    // O `hard` recria também o que foi só tirado do índice: o que ele vai gravar sai do índice, e não do HEAD.
-    if (mode === 'hard' && onWindows()) await this.assertNotThroughLink(await this.addedPaths([sha], ['--cached', '-R']))
+    if (mode === 'hard') await this.assertReset(sha)
     await this.git(['reset', `--${mode}`, sha, '--'])
   }
 
@@ -2128,22 +2169,25 @@ export class GitRepository implements RepoApi {
       // O `pull` abaixo busca outra vez, porque refazer à mão o merge ou o rebase dele divergiria da configuração do
       // usuário. Limite: o que o servidor publicar entre as duas buscas não é conferido.
       try {
-        await this.git(['fetch'])
+        // `--no-all`: com `fetch.all`, o `FETCH_HEAD` começaria por outro remoto.
+        await this.git(['fetch', '--no-all'])
       } catch (error) {
         return this.conflictResult(error)
       }
-      // No rebase vale a árvore inteira do destino mais os commits locais repetidos; no merge, só o que o outro lado
-      // mexeu. Qual dos dois é só se pergunta quando há suspeito.
+      // O autostash vale nos dois modos. No rebase vale a árvore inteira do destino mais os commits locais repetidos; no
+      // merge, só o que o outro lado mexeu. Qual dos dois é só se pergunta quando há suspeito.
+      await this.assertReset('HEAD')
       try {
-        await this.assertNoLooseLinks('FETCH_HEAD', 'tree')
-        await this.assertLog(['FETCH_HEAD..HEAD'], true)
+        await this.assertReplay('FETCH_HEAD', ['FETCH_HEAD..HEAD'], true)
       } catch (error) {
         const branch = (await this.headRef())?.slice('refs/heads/'.length)
         const config = await this.output(['config', '--get-regexp', 'rebase$'], ONE_IS_NO)
         // O `true` do fim só sobra como valor na chave escrita sem valor, que é verdadeira.
         const values = new Map(nonEmptyLines(config).map((line) => `${line} true`.split(' ') as [string, string]))
         // A chave da branch vence a geral, e o último valor lido é o que vale.
-        if ((values.get(`branch.${branch}.rebase`) ?? values.get('pull.rebase') ?? 'false') !== 'false') throw error
+        const rebase = values.get(`branch.${branch}.rebase`) ?? values.get('pull.rebase') ?? ''
+        // As formas de falso do git; vazio e sem chave também são merge.
+        if (!/^(false|no|off|0)?$/i.test(rebase)) throw error
         await this.assertNoLooseLinks('FETCH_HEAD', 'merge')
       }
     }
@@ -2277,13 +2321,14 @@ export class GitRepository implements RepoApi {
   // ------------------------------------------------------------------- stash
 
   async stash(message?: string): Promise<void> {
+    await this.assertReset('HEAD')
     await this.git(['stash', 'push', '--include-untracked', ...(message ? ['-m', message] : [])])
   }
 
   async stashApply(index: number, pop = false): Promise<OperationResult> {
     const stash = `stash@{${Number(index)}}`
     // O terceiro pai guarda os não rastreados e pode não existir. O commit do índice não vai para o disco.
-    if (onWindows()) await this.assertLog([stash, `${stash}^3`])
+    await this.assertLog([stash, `${stash}^3`])
     return this.runOperation(['stash', pop ? 'pop' : 'apply', stash], () => (pop ? t('core.stashPopped') : t('core.stashApplied')))
   }
 
@@ -2523,8 +2568,8 @@ export class GitRepository implements RepoApi {
   /** Volta um arquivo para a versão que ele tinha num commit (fica no stage). */
   async restoreFile(sha: string, path: string): Promise<void> {
     assertCommit(sha)
-    if (onWindows()) await this.assertNotThroughLink([path])
-    await this.git(['checkout', sha, '--', path])
+    await this.assertCheckout(sha, [path])
+    await this.git(['--literal-pathspecs', 'checkout', sha, '--', path])
   }
 
   /**
@@ -2625,10 +2670,8 @@ export class GitRepository implements RepoApi {
     }
     const todoFile = join(dir, 'todo.txt')
     await writeFile(todoFile, todo.join('\n') + '\n', 'utf8')
-    if (onWindows()) {
-      if (base) await this.assertNoLooseLinks(base, 'tree')
-      await this.assertLog(steps.map((s) => s.sha))
-    }
+    await this.assertReset('HEAD')
+    await this.assertReplay(base, steps.map((s) => s.sha))
     return this.runOperation(['rebase', '-i', '--autostash', base ?? '--root'], () => t('core.historyRewritten'), {
       env: { GIT_SEQUENCE_EDITOR: `cp ${shellQuote(todoFile)}` }
     })
