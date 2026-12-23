@@ -298,7 +298,8 @@ describe('checkoutAndUpdate', () => {
       await t.publish({ 'd/dois.txt': '2\n' })
 
       if (process.platform === 'win32') {
-        // No Windows o git atravessa a junção como pasta comum, e a pasta rastreada não está ausente do disco.
+        // No Windows o git atravessa a junção como pasta comum, e a pasta rastreada já tem o mesmo conteúdo: a conferência
+        // a aceita por escolha (ver `looseLinks`), e o arquivo novo cai no destino da junção.
         expect((await t.repo.checkoutAndUpdate('origin/x', mode)).ok).toBe(true)
         expect(readFileSync(join(outside, 'dois.txt'), 'utf8')).toBe('2\n')
       } else {
