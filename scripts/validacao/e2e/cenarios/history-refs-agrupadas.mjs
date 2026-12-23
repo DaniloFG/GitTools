@@ -130,14 +130,15 @@ export default {
     await app.page.locator('.modal').waitFor()
     await app.page.locator('.modal .modal-footer button', { hasText: 'Yes, delete' }).click()
     await app.page.locator('.modal').waitFor({ state: 'detached' })
-    const remotas = (await execFileAsync('git', ['ls-remote', '--heads', bare], { encoding: 'utf8' })).stdout
-    expect.verdadeiro(remotas.includes('refs/heads/main'), 'main deveria continuar no remoto')
-    expect.verdadeiro(!remotas.includes('refs/heads/feature/x'), 'feature/x ainda existe no remoto depois de apagar')
-    expect.verdadeiro((await app.git('branch', '--list', 'feature/x')).includes('feature/x'), 'a branch local feature/x sumiu')
+    // O modal fecha antes de o git terminar o apagamento: a linha sem grupo é a espera que garante que ele terminou.
     const depois = await expect.ate(async () => {
       const etiq = await app.page.evaluate(etiquetas, curto(ids.discount))
       return etiq && etiq.every((x) => !x.grupo) ? etiq : null
     }, 'linha de feature/x sem grupo depois de apagar a remota')
     expect.igual(depois.map((x) => x.texto), ['feature/x'], 'linha de feature/x só com a local')
+    const remotas = (await execFileAsync('git', ['ls-remote', '--heads', bare], { encoding: 'utf8' })).stdout
+    expect.verdadeiro(remotas.includes('refs/heads/main'), 'main deveria continuar no remoto')
+    expect.verdadeiro(!remotas.includes('refs/heads/feature/x'), 'feature/x ainda existe no remoto depois de apagar')
+    expect.verdadeiro((await app.git('branch', '--list', 'feature/x')).includes('feature/x'), 'a branch local feature/x sumiu')
   }
 }
