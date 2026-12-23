@@ -294,6 +294,16 @@ describe('GitRepository: processos git do checkout de branch remota', () => {
     expect((await countGit(() => t.repo.checkout('origin/novo'))).processes).toHaveLength(4)
   })
 
+  it('remoto com barra no nome: refs() e branches() seguem em 1 processo; de remota sem local, 4 (#295)', async () => {
+    const t = await withRemoteBranches()
+    await t.git('remote', 'rename', 'origin', 'my/remote')
+    const refs = await countGit(() => t.repo.refs())
+    expect(refs.processes).toHaveLength(1)
+    expect(refs.result.branches.find((b) => b.name === 'my/remote/novo')?.remote).toBe('my/remote')
+    expect((await countGit(() => t.repo.branches())).processes).toHaveLength(1)
+    expect((await countGit(() => t.repo.checkout('my/remote/novo'))).processes).toHaveLength(4)
+  })
+
   it('contar o que falta (local sem o upstream clicado): 1; "Só trocar" continua em 2', async () => {
     const t = await withRemoteBranches()
     const counted = await countGit(() => t.repo.aheadBehind('refs/heads/x', 'refs/remotes/origin/x'))

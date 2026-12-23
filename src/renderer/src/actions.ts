@@ -158,7 +158,12 @@ export function useActions() {
       return
     }
     const upstream = data.branches.find((b) => !b.remote && b.name === name)?.upstream
-    const upstreamRemote = upstream ? remotes.find((r) => upstream.startsWith(`${r}/`)) : undefined
+    // A branch remota lida já traz o remoto certo, mesmo com barra no nome. Sem ela, o prefixo mais longo.
+    const tracked = data.branches.find((b) => b.remote && b.name === upstream)?.remote
+    const upstreamRemote =
+      tracked && remotes.includes(tracked)
+        ? tracked
+        : remotes.filter((r) => upstream?.startsWith(`${r}/`)).sort((a, b) => b.length - a.length)[0]
     const choice = await askPush({ branch: name, remotes, remote: upstreamRemote ?? (remotes.includes('origin') ? 'origin' : remotes[0]) })
     if (!choice) return
     // Para o remote do upstream, não informar o remote: o git envia para a branch que ela acompanha.
@@ -206,7 +211,8 @@ export function useActions() {
   async function deleteRemoteBranch(branch: BranchInfo) {
     const { remote, name } = branch
     if (!remote) return
-    const short = name.slice(remote.length + 1)
+    // Pelo nome completo da ref: o curto ganha o prefixo `remotes/` quando é ambíguo.
+    const short = branch.fullRef.slice('refs/remotes/'.length + remote.length + 1)
     const ok = await confirm({
       title: t('actions.deleteRemoteBranch.title'),
       message: t('actions.deleteRemoteBranch.message', { name }),

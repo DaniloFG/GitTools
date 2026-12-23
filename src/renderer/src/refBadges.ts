@@ -35,8 +35,8 @@ export function groupRefs(refs: readonly string[], branches: ReadonlyMap<string,
   }
   if (locais.size === 0) return refs.map((ref) => ({ ref }))
 
-  // Passada 2: cada remota vai para a sua local; sem dona, fica solta. O nome curto sai pelo tamanho do remoto. Remoto
-  // com barra (`my/remote`) só agrupa pelo upstream: a leitura de `remote` traz só a primeira parte do nome.
+  // Passada 2: cada remota vai para a sua local; sem dona, fica solta. O nome curto sai pelo tamanho do remoto, que o
+  // núcleo entrega inteiro mesmo com barra no nome (`my/remote`).
   const grupos = new Map<string, RefSegment[]>()
   const agrupadas = new Set<string>()
   const remotosUsados = new Set<string>()

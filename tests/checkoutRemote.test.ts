@@ -645,3 +645,70 @@ describe('checkoutAndUpdate', () => {
     expect((await t.git('rev-parse', '--abbrev-ref', '@{u}')).trim()).toBe('origin/feature/y')
   })
 })
+
+describe('checkout com remoto de barra no nome (#295)', () => {
+  /** Além de `origin`, o remoto `my/remote` (outro bare) com `main` e `nova`, buscadas. */
+  async function withSlashRemote() {
+    const t = await withRemote()
+    const second = tempDir()
+    await runGit(second, ['init', '-q', '--bare', '-b', 'main'])
+    await t.git('remote', 'add', 'my/remote', second)
+    await t.git('push', '-q', 'my/remote', 'main', 'main:nova')
+    await t.git('fetch', '-q', 'my/remote')
+    const config = async (key: string) => (await t.git('config', key)).trim()
+    const locals = async () => (await t.git('for-each-ref', '--format=%(refname:short)', 'refs/heads')).split('\n').filter(Boolean)
+    return { ...t, second, config, locals }
+  }
+
+  it('sem local, cria `nova` acompanhando `my/remote/nova`', async () => {
+    const t = await withSlashRemote()
+    await t.repo.checkout('my/remote/nova')
+    expect(await t.current()).toBe('nova')
+    expect(await t.config('branch.nova.remote')).toBe('my/remote')
+    expect(await t.config('branch.nova.merge')).toBe('refs/heads/nova')
+    expect(await t.locals()).toEqual(['main', 'nova', 'x'])
+  })
+
+  it('com a local, só troca para ela', async () => {
+    const t = await withSlashRemote()
+    await t.git('checkout', '-q', 'x')
+    await t.repo.checkout('my/remote/main')
+    expect(await t.current()).toBe('main')
+    expect(await t.locals()).toEqual(['main', 'x'])
+  })
+
+  it('checkoutAndUpdate busca no remoto certo e avança a local', async () => {
+    const t = await withSlashRemote()
+    await t.serverGit('remote', 'add', 'second', t.second)
+    await t.serverGit('checkout', '-q', 'main')
+    writeFileSync(join(t.server, 'novo.txt'), 'n\n')
+    await t.serverGit('add', '-A')
+    await t.serverGit('commit', '-q', '-m', 'no segundo')
+    await t.serverGit('push', '-q', 'second', 'main')
+    const tip = await t.serverGit('rev-parse', 'HEAD')
+    await t.git('checkout', '-q', 'x')
+
+    expect((await t.repo.checkoutAndUpdate('my/remote/main', 'ff')).ok).toBe(true)
+
+    expect(await t.current()).toBe('main')
+    expect(await t.rev('HEAD')).toBe(tip)
+    expect(await t.config('branch.main.remote')).toBe('origin')
+  })
+
+  it('em `origin`, a local criada acompanha a remota como antes', async () => {
+    const t = await withSlashRemote()
+    await t.git('update-ref', 'refs/remotes/origin/feature/z', 'HEAD')
+    await t.repo.checkout('origin/feature/z')
+    expect(await t.current()).toBe('feature/z')
+    expect(await t.config('branch.feature/z.remote')).toBe('origin')
+    expect(await t.config('branch.feature/z.merge')).toBe('refs/heads/feature/z')
+  })
+
+  it('remota cuja local começaria por "-" é recusada sem mudar nada', async () => {
+    const t = await withSlashRemote()
+    await t.git('update-ref', 'refs/remotes/my/remote/-f', 'HEAD')
+    const before = await t.snapshot()
+    expect(await messageOf(t.repo.checkout('my/remote/-f'))).toBe('Branch inválida: "-f"')
+    expect(await t.snapshot()).toEqual(before)
+  })
+})

@@ -1,9 +1,10 @@
-import { readFileSync, existsSync } from 'node:fs'
+import { readFileSync, existsSync, mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { describe, expect, it, vi } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { changeKeys, parseDiff } from '../src/core/diff'
 import { runGit } from '../src/core/exec'
-import { parseNumstat, UNTRACKED_STATS_LIMIT } from '../src/core/repository'
+import { GitRepository, parseNumstat, UNTRACKED_STATS_LIMIT } from '../src/core/repository'
 import { DIFF_MAX_BYTES } from '../src/shared/types'
 import { createRepo, lines } from './helpers'
 
@@ -725,5 +726,60 @@ describe('commitDetails e diff de commit: iguais ao caminho anterior', () => {
     expect(history.map((e) => [e.path, e.oldPath])).toEqual([['b.txt', 'a.txt'], ['a.txt', undefined]])
     const [viaHistory] = await t.repo.diff({ kind: 'commit', sha: history[0].sha, path: history[0].path, oldPath: history[0].oldPath })
     expect(viaHistory).toMatchObject({ changeType: 'renamed', additions: 1, deletions: 1 })
+  })
+})
+
+describe('remoto com barra no nome (#295)', () => {
+  const dirs: string[] = []
+  afterEach(() => {
+    while (dirs.length) rmSync(dirs.pop()!, { recursive: true, force: true })
+  })
+  const tempDir = () => {
+    const dir = mkdtempSync(join(tmpdir(), 'gittools-slash-'))
+    dirs.push(dir)
+    return dir
+  }
+
+  /** Repositório com o remoto `my/remote` (bare de verdade), que tem `main` e `feature/x`, buscadas. */
+  async function withSlashRemote() {
+    const t = await createRepo()
+    const bare = tempDir()
+    await runGit(bare, ['init', '-q', '--bare', '-b', 'main'])
+    await t.commit('init', { 'a.txt': 'a\n' })
+    await t.git('remote', 'add', 'my/remote', bare)
+    await t.git('push', '-q', 'my/remote', 'main', 'main:feature/x')
+    await t.git('fetch', '-q', 'my/remote')
+    return t
+  }
+
+  const remotesOf = (branches: { name: string; remote: string | null }[]) =>
+    Object.fromEntries(branches.filter((b) => b.remote !== null).map((b) => [b.name, b.remote]))
+
+  it('branches() e refs() trazem o nome inteiro do remoto', async () => {
+    const t = await withSlashRemote()
+    const expected = { 'my/remote/feature/x': 'my/remote', 'my/remote/main': 'my/remote' }
+    expect(remotesOf(await t.repo.branches())).toEqual(expected)
+    expect(remotesOf((await t.repo.refs()).branches)).toEqual(expected)
+  })
+
+  it('com `my` e `my/remote` juntos, cada ref fica com o seu remoto', async () => {
+    const t = await withSlashRemote()
+    // Pelo `git config`: versões novas do git recusam no `remote add` um nome que contém outro.
+    await t.git('config', 'remote.my.url', tempDir())
+    await t.git('update-ref', 'refs/remotes/my/solo/y', 'HEAD')
+    expect(remotesOf(await t.repo.branches())).toEqual({
+      'my/remote/feature/x': 'my/remote',
+      'my/remote/main': 'my/remote',
+      'my/solo/y': 'my'
+    })
+  })
+
+  it('num worktree, lê os remotos do config comum', async () => {
+    const t = await withSlashRemote()
+    const dir = join(tempDir(), 'wt')
+    await t.git('worktree', 'add', '-q', '-b', 'wt', dir)
+    const repo = await GitRepository.open(dir)
+    expect(remotesOf(await repo.branches())['my/remote/feature/x']).toBe('my/remote')
+    expect(remotesOf((await repo.refs()).branches)['my/remote/main']).toBe('my/remote')
   })
 })

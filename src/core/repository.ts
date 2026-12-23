@@ -46,6 +46,7 @@ import { invalidIdentityField } from '../shared/commitIdentity'
 import { chunkArgs } from './chunk'
 import { GitError, runGit, type RunOptions, type RunResult } from './exec'
 import { openRegularFile, readRegularFile, resolveInside, resolveInsideParent, resolveInsideReal } from './paths'
+import { hasSeveralSlashes, readRemoteNames, splitRemoteRef } from './remoteNames'
 
 const DIFF_ARGS = [
   'diff',
@@ -390,13 +391,19 @@ const BRANCH_FORMAT = [
   '%(contents:subject)'
 ].join('%1f')
 
-function parseBranches(stdout: string): BranchInfo[] {
+/** Alguma linha de BRANCH_FORMAT é uma ref remota com duas barras ou mais depois de `refs/remotes/`. */
+const SLASHED_REMOTE_REF = /^refs\/remotes\/[^/\x1f\n]*\/[^/\x1f\n]*\//m
+const NO_REMOTE_NAMES: ReadonlySet<string> = new Set()
+
+function parseBranches(stdout: string, remoteNames: ReadonlySet<string>): BranchInfo[] {
   const branches: BranchInfo[] = []
   for (const line of stdout.split('\n')) {
     if (!line) continue
     const [fullRef, name, sha, upstream, track, head, date, subject] = line.split(FS)
     if (fullRef.endsWith('/HEAD')) continue
-    const remote = fullRef.startsWith('refs/remotes/') ? fullRef.split('/')[2] : null
+    const remote = fullRef.startsWith('refs/remotes/')
+      ? (splitRemoteRef(fullRef.slice('refs/remotes/'.length), remoteNames)?.remote ?? fullRef.split('/')[2])
+      : null
     branches.push({
       name,
       fullRef,
@@ -544,6 +551,20 @@ export class GitRepository implements RepoApi {
     return runGit(this.root, args, options)
   }
 
+  /** Remotos do config, do disco (sem processo quando a pasta .git já é conhecida, como depois do `open`). */
+  private remoteNames(): Promise<ReadonlySet<string>> {
+    return this.gitDir().then(readRemoteNames, () => NO_REMOTE_NAMES)
+  }
+
+  /** `splitRemoteRef` com os remotos lidos só quando há mais de um lugar onde cortar. */
+  private async splitRemote(short: string) {
+    return splitRemoteRef(short, hasSeveralSlashes(short) ? await this.remoteNames() : NO_REMOTE_NAMES)
+  }
+
+  private async parseBranchLines(stdout: string): Promise<BranchInfo[]> {
+    return parseBranches(stdout, SLASHED_REMOTE_REF.test(stdout) ? await this.remoteNames() : NO_REMOTE_NAMES)
+  }
+
   /**
    * Roda `git <prefix> <itens...> <suffix>` em lotes: cada chamada leva só os itens que cabem na
    * linha de comando (com milhares de caminhos ou shas ela estoura o limite do sistema). Os lotes
@@ -666,7 +687,7 @@ export class GitRepository implements RepoApi {
 
   async branches(): Promise<BranchInfo[]> {
     const { stdout } = await this.git(['for-each-ref', `--format=${BRANCH_FORMAT}`, 'refs/heads', 'refs/remotes'])
-    return parseBranches(stdout)
+    return this.parseBranchLines(stdout)
   }
 
   async tags(): Promise<TagInfo[]> {
@@ -701,7 +722,7 @@ export class GitRepository implements RepoApi {
     }
     // Mesma ordem de `tags()`: mais recentes primeiro e, em empate, pelo nome.
     tags.sort((a, b) => b.date - a.date || (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
-    return { branches: parseBranches(branchLines.join('\n')), tags: tags.map(({ name, sha }) => ({ name, sha })) }
+    return { branches: await this.parseBranchLines(branchLines.join('\n')), tags: tags.map(({ name, sha }) => ({ name, sha })) }
   }
 
   async stashes(): Promise<StashInfo[]> {
@@ -1109,9 +1130,11 @@ export class GitRepository implements RepoApi {
   async checkout(ref: string): Promise<void> {
     assertRef(ref)
     if (!(await this.refExists(`refs/heads/${ref}`)) && (await this.refExists(`refs/remotes/${ref}`))) {
-      const local = ref.slice(ref.indexOf('/') + 1)
+      const local = (await this.splitRemote(ref))?.branch ?? ref
+      assertRef(local, 'branch')
       if (await this.refExists(`refs/heads/${local}`)) await this.switchTo([local, '--'])
-      else await this.switchTo(['--track', ref, '--'])
+      // O nome da local vai explícito: `--track <ref>` cortaria na primeira barra e criaria `remote/x` em `my/remote`.
+      else await this.switchTo(['-b', local, '--track', `refs/remotes/${ref}`, '--'])
       return
     }
     await this.switchTo([ref, '--'])
@@ -1151,10 +1174,9 @@ export class GitRepository implements RepoApi {
    */
   async checkoutAndUpdate(ref: string, mode: 'ff' | 'merge'): Promise<OperationResult> {
     assertRef(ref)
-    const slash = ref.indexOf('/')
-    const remote = ref.slice(0, slash)
-    const branch = ref.slice(slash + 1)
-    if (slash <= 0 || !branch || FORBIDDEN_IN_BRANCH.test(ref)) throw new Error(t('core.invalidRef.ref', { ref }))
+    const parts = FORBIDDEN_IN_BRANCH.test(ref) ? null : await this.splitRemote(ref)
+    if (!parts) throw new Error(t('core.invalidRef.ref', { ref }))
+    const { remote, branch } = parts
     assertRef(remote)
     assertRef(branch, 'branch')
     if (mode !== 'ff' && mode !== 'merge') throw new Error(t('core.invalidRef.ref', { ref: String(mode) }))
@@ -1989,8 +2011,10 @@ export class GitRepository implements RepoApi {
       args = ['push', '-u', ...flags, first, branch]
     } else if (options.branch) {
       // Outra branch que não a atual: o `git push` sem argumentos só serve para a atual.
-      const slash = upstream.indexOf('/')
-      args = ['push', ...flags, '--', upstream.slice(0, slash), `${branch}:${upstream.slice(slash + 1)}`]
+      const parts = await this.splitRemote(upstream)
+      // Upstream sem remoto (outra branch local): não há para onde enviar.
+      if (!parts) throw new Error(t('core.invalidRef.ref', { ref: upstream }))
+      args = ['push', ...flags, '--', parts.remote, `${branch}:${parts.branch}`]
     } else {
       args = ['push', ...flags]
     }
