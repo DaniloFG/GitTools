@@ -385,6 +385,13 @@ export const ptBR = {
     }
   },
   actions: {
+    switchBranch: {
+      distance: '{local}: {ahead} à frente e {behind} atrás de {ref}.',
+      ahead: { one: '{local} está {count} commit à frente de {ref}.', other: '{local} está {count} commits à frente de {ref}.' },
+      switchPull: 'Trocar e atualizar (pull)',
+      switchOnly: 'Só trocar',
+      pull: 'Atualizar (pull)'
+    },
     editMessage: {
       title: 'Editar a mensagem do último commit',
       subject: 'Título',
@@ -1081,6 +1088,12 @@ export const ptBR = {
     reverted: 'Commit {sha} revertido.',
     fetchDone: 'Fetch concluído.',
     pullDone: 'Pull concluído.',
+    overwritten: 'Estes arquivos seriam sobrescritos. Faça commit, stash ou mova-os antes:\n{files}',
+    otherFiles: { one: 'e outro {count}', other: 'e outros {count}' },
+    branchInWorktree: 'A branch já está aberta no worktree {path}',
+    notFastForward: 'Não dá para avançar rápido: as branches divergiram.',
+    stayedOn: 'Não foi possível voltar: você ficou na branch {branch}.',
+    operationPending: 'Conclua ou aborte a operação em andamento antes de atualizar.',
     pushNeedsBranch: 'Faça checkout de uma branch para enviar (push).',
     noRemotes: 'Este repositório não tem remotos configurados.',
     pushDone: 'Push concluído.',

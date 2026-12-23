@@ -2,12 +2,13 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 import type { BranchInfo } from '../../src/shared/types'
 import { setLocale, t } from '../../src/shared/i18n'
 
-// O hook só junta ações já prontas: aqui elas são simuladas e o teste olha apenas os itens que saem.
-vi.mock('../../src/renderer/src/actions', () => ({ useActions: () => ({ head: 'main' }) }))
+// O hook só junta ações já prontas: aqui elas são simuladas e o teste olha os itens que saem e o que eles chamam.
+const calls = vi.hoisted(() => ({ merge: vi.fn(), rebase: vi.fn(), checkout: vi.fn() }))
+vi.mock('../../src/renderer/src/actions', () => ({ useActions: () => ({ head: 'main', checkout: calls.checkout }) }))
 vi.mock('../../src/renderer/src/context', () => ({
-  useAppActions: () => ({ run: vi.fn(), openStudio: vi.fn(), openCompare: vi.fn() })
+  useAppActions: () => ({ run: (_label: string, fn: () => unknown) => fn(), openStudio: vi.fn(), openCompare: vi.fn() })
 }))
-vi.mock('../../src/renderer/src/git', () => ({ git: {} }))
+vi.mock('../../src/renderer/src/git', () => ({ git: { merge: calls.merge, rebase: calls.rebase } }))
 
 const { useBranchMenu } = await import('../../src/renderer/src/branchMenu')
 
@@ -73,5 +74,35 @@ describe('useBranchMenu: Delete remote branch', () => {
     for (const options of [undefined, { forcePush: false }]) {
       expect(labels(useBranchMenu(() => {}, options)(local))).not.toContain(deleteRemote())
     }
+  })
+})
+
+describe('useBranchMenu: o que cada item passa ao git (#294)', () => {
+  beforeEach(() => {
+    setLocale('pt-BR')
+    vi.clearAllMocks()
+  })
+
+  const click = (branch: BranchInfo, label: string) => {
+    const item = useBranchMenu(() => {})(branch).find((i) => i !== 'separator' && i.label === label)
+    expect(item, label).toBeDefined()
+    if (item && item !== 'separator') item.onClick?.()
+  }
+  const homonym = { ...local, name: 'x', rev: 'heads/x' } as BranchInfo
+
+  it('merge e rebase usam a revisão; o checkout usa o nome', () => {
+    click(homonym, t('actions.branchDrop.merge', { source: 'x', target: 'main' }))
+    expect(calls.merge).toHaveBeenCalledWith('heads/x', 'main')
+    click(homonym, t('actions.branchDrop.rebase', { source: 'main', target: 'x' }))
+    expect(calls.rebase).toHaveBeenCalledWith('main', 'heads/x')
+    click(homonym, t('sidebar.menu.checkoutBranch', { branch: 'x' }))
+    expect(calls.checkout).toHaveBeenCalledWith('x')
+  })
+
+  it('sem tag homônima, merge e rebase seguem com o nome', () => {
+    click(local, t('actions.branchDrop.merge', { source: 'feature/x', target: 'main' }))
+    expect(calls.merge).toHaveBeenCalledWith('feature/x', 'main')
+    click(local, t('actions.branchDrop.rebase', { source: 'main', target: 'feature/x' }))
+    expect(calls.rebase).toHaveBeenCalledWith('main', 'feature/x')
   })
 })

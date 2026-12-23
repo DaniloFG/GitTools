@@ -387,6 +387,13 @@ export const hi: Messages = {
     }
   },
   actions: {
+    switchBranch: {
+      distance: '{local}: {ref} से {ahead} आगे और {behind} पीछे।',
+      ahead: { one: '{local}, {ref} से {count} commit आगे है।', other: '{local}, {ref} से {count} commits आगे है।' },
+      switchPull: 'Switch करें और update करें (pull)',
+      switchOnly: 'सिर्फ़ switch करें',
+      pull: 'Update करें (pull)'
+    },
     editMessage: {
       title: 'आख़िरी commit का संदेश बदलें',
       subject: 'शीर्षक',
@@ -1083,6 +1090,12 @@ export const hi: Messages = {
     reverted: 'Commit {sha} revert किया गया।',
     fetchDone: 'Fetch पूरा हुआ।',
     pullDone: 'Pull पूरा हुआ।',
+    overwritten: 'ये फ़ाइलें अधिलेखित हो जाएँगी। पहले इन्हें commit, stash या कहीं और करें:\n{files}',
+    otherFiles: { one: 'और {count} अन्य', other: 'और {count} अन्य' },
+    branchInWorktree: 'यह branch पहले से worktree {path} में खुली है',
+    notFastForward: 'Fast-forward संभव नहीं: branches अलग हो चुकी हैं।',
+    stayedOn: 'वापस नहीं जा सके: आप branch {branch} पर ही रहे।',
+    operationPending: 'Update करने से पहले चल रहा ऑपरेशन पूरा करें या रद्द करें।',
     pushNeedsBranch: 'Push के लिए किसी branch का checkout करें।',
     noRemotes: 'इस repository में कोई remote सेट नहीं है।',
     pushDone: 'Push पूरा हुआ।',

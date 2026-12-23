@@ -40,7 +40,7 @@ describe('classifyCall', () => {
   })
 
   it('o que muda com o estado do repositório é volátil', () => {
-    for (const method of ['status', 'branches', 'tags', 'refs', 'stashes', 'log', 'operationState', 'remotes', 'listFiles', 'fileHistory', 'analytics', 'branchCommits', 'rebasePlan', 'info']) {
+    for (const method of ['status', 'branches', 'tags', 'refs', 'stashes', 'log', 'operationState', 'remotes', 'listFiles', 'fileHistory', 'analytics', 'branchCommits', 'aheadBehind', 'rebasePlan', 'info']) {
       expect(classifyCall(method, []), method).toBe('volatile')
     }
   })
@@ -51,7 +51,7 @@ describe('classifyCall', () => {
   })
 
   it('qualquer outro método (inclusive um que ainda nem existe) é uma alteração', () => {
-    for (const method of ['commit', 'checkout', 'stageFiles', 'writeFile', 'cherryPickFiles', 'addRemoteUrl', 'push', 'métodoNovo']) {
+    for (const method of ['commit', 'checkout', 'checkoutAndUpdate', 'stageFiles', 'writeFile', 'cherryPickFiles', 'addRemoteUrl', 'push', 'métodoNovo']) {
       expect(classifyCall(method, []), method).toBe('mutation')
     }
   })

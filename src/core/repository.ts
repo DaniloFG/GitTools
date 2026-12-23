@@ -46,6 +46,7 @@ import { invalidIdentityField } from '../shared/commitIdentity'
 import { chunkArgs } from './chunk'
 import { GitError, runGit, type RunOptions, type RunResult } from './exec'
 import { openRegularFile, readRegularFile, resolveInside, resolveInsideParent, resolveInsideReal } from './paths'
+import { hasSeveralSlashes, readRemoteNames, splitRemoteRef } from './remoteNames'
 
 const DIFF_ARGS = [
   'diff',
@@ -87,6 +88,12 @@ const analyticsHash = (parts: string[]): string => createHash('sha1').update(['v
 /** Cede a vez ao event loop: o processo principal atende janelas e IPC entre um lote de registros e outro. */
 const yieldToLoop = () => new Promise<void>((resolve) => setImmediate(resolve))
 const RS = '\x1e'
+/**
+ * Vai em todo `log`/`show` cujo formato tem `%D`: com `log.decorate=full` na configuração do usuário, o `%D` sairia
+ * como `refs/heads/main`. Com a opção ele sai curto, e sem ligar os filtros de decoração (`log.excludeDecoration`),
+ * como faria `--decorate=short`.
+ */
+const NO_DECORATE = '--no-decorate'
 const ANALYTICS_FORMAT = '%x1e%H%x1f%P%x1f%aN%x1f%aE%x1f%cN%x1f%cE%x1f%at%x1f%ct%x1f%s%x1f%D%x1f%b%x1d'
 const COMMIT_FORMAT = ['%H', '%P', '%an', '%ae', '%at', '%s', '%D'].join('%x1f') + '%x1e'
 
@@ -362,12 +369,17 @@ function parseBlame(path: string, output: string): BlameResult {
   return result
 }
 
+/** Um trecho do nome do remoto, entre barras: não parece opção, não é oculto e não tem espaço. */
+const REMOTE_SEGMENT = /^[A-Za-z0-9][\w.-]*$/
+
 /** Acesso de alto nível a um repositório git, usado pela interface gráfica. */
 /** Valida nome e URL de um remote antes de passá-los ao git (nada que pareça opção ou tenha espaços). */
 function checkRemote(name: string, url: string): { name: string; url: string } {
   const cleanName = String(name ?? '').trim()
   const cleanUrl = String(url ?? '').trim()
-  if (!/^[A-Za-z0-9][\w.-]*$/.test(cleanName) || cleanName.endsWith('.lock') || cleanName.includes('..')) throw new Error(t('remotes.invalidName'))
+  // O git aceita barra no nome (`my/remote`): a regra vale para cada trecho, o que recusa barra sobrando.
+  const valid = cleanName.split('/').every((part) => REMOTE_SEGMENT.test(part) && !part.endsWith('.lock'))
+  if (!valid || cleanName.includes('..')) throw new Error(t('remotes.invalidName'))
   if (!cleanUrl || cleanUrl.startsWith('-') || /[\0\r\n]/.test(cleanUrl)) throw new Error(t('remotes.invalidUrl'))
   return { name: cleanName, url: cleanUrl }
 }
@@ -377,26 +389,61 @@ const BRANCH_FORMAT = [
   '%(refname)',
   '%(refname:short)',
   '%(objectname)',
-  '%(upstream:short)',
+  '%(upstream)',
   '%(upstream:track,nobracket)',
   '%(HEAD)',
   '%(committerdate:unix)',
   '%(contents:subject)'
 ].join('%1f')
 
-function parseBranches(stdout: string): BranchInfo[] {
+/** Alguma linha de BRANCH_FORMAT é uma ref remota com duas barras ou mais depois de `refs/remotes/`. */
+const SLASHED_REMOTE_REF = /^refs\/remotes\/[^/\x1f\n]*\/[^/\x1f\n]*\//m
+const NO_REMOTE_NAMES: ReadonlySet<string> = new Set()
+
+/** A ref sem o prefixo de branch local ou remota. */
+const branchName = (fullRef: string) => fullRef.replace(/^refs\/(heads|remotes)\//, '')
+
+/**
+ * Nome de cada branch, por `fullRef`: a ref sem o prefixo, que é o que o `%D` do log traz. O `%(refname:short)` vira
+ * `heads/x` quando há uma tag `x`, e a etiqueta não achava a branch. Exceção: com local e remota de mesmo nome
+ * (`origin/x`), as duas ficam com o curto do git, para os nomes continuarem únicos.
+ */
+function branchNames(rows: readonly string[][]): Map<string, string> {
+  const locals = new Set<string>()
+  for (const [fullRef] of rows) if (fullRef.startsWith('refs/heads/')) locals.add(branchName(fullRef))
+  const shared = new Set<string>()
+  for (const [fullRef] of rows) if (fullRef.startsWith('refs/remotes/') && locals.has(branchName(fullRef))) shared.add(branchName(fullRef))
+  return new Map(rows.map(([fullRef, short]) => [fullRef, shared.has(branchName(fullRef)) ? short : branchName(fullRef)]))
+}
+
+/** `name` é a ref sem `refs/tags/`; o curto do git só vai em `rev` quando difere (branch ou remota de mesmo nome). */
+function tagInfo(fullRef: string, short: string, sha: string): TagInfo {
+  const name = fullRef.slice('refs/tags/'.length)
+  return { name, ...(short === name ? {} : { rev: short }), sha }
+}
+
+function parseBranches(stdout: string, remoteNames: ReadonlySet<string>): BranchInfo[] {
+  const rows = stdout
+    .split('\n')
+    .filter(Boolean)
+    .map((line) => line.split(FS))
+    .filter(([fullRef]) => !fullRef.endsWith('/HEAD'))
+  const names = branchNames(rows)
   const branches: BranchInfo[] = []
-  for (const line of stdout.split('\n')) {
-    if (!line) continue
-    const [fullRef, name, sha, upstream, track, head, date, subject] = line.split(FS)
-    if (fullRef.endsWith('/HEAD')) continue
-    const remote = fullRef.startsWith('refs/remotes/') ? fullRef.split('/')[2] : null
+  for (const [fullRef, short, sha, upstream, track, head, date, subject] of rows) {
+    const name = names.get(fullRef) ?? short
+    const remote = fullRef.startsWith('refs/remotes/')
+      ? (splitRemoteRef(fullRef.slice('refs/remotes/'.length), remoteNames)?.remote ?? fullRef.split('/')[2])
+      : null
     branches.push({
       name,
+      // O curto do git é a forma sem ambiguidade: só vai quando o nome sozinho não serve como revisão.
+      ...(short === name ? {} : { rev: short }),
       fullRef,
       remote,
       sha,
-      upstream: upstream || null,
+      // Igual ao `name` da branch acompanhada; se ela não existe mais, a ref sem o prefixo.
+      upstream: upstream ? (names.get(upstream) ?? branchName(upstream)) : null,
       ahead: Number(/ahead (\d+)/.exec(track)?.[1] ?? 0),
       behind: Number(/behind (\d+)/.exec(track)?.[1] ?? 0),
       current: head === '*',
@@ -405,6 +452,55 @@ function parseBranches(stdout: string): BranchInfo[] {
     })
   }
   return branches
+}
+
+/**
+ * Caracteres que o git não aceita em nome de branch. Num refspec do `fetch` eles mudariam o que é gravado
+ * (`origin/x:refs/heads/main` escreveria na main), então são recusados antes de qualquer processo.
+ */
+const FORBIDDEN_IN_BRANCH = /[:*?[\\^~]/
+/** Máximo de arquivos citados quando a troca ou a atualização é recusada; o resto vira uma contagem. */
+const REFUSED_FILES_SHOWN = 10
+/** Conferências de disco ao mesmo tempo antes de um merge. */
+const DISK_CHECKS_AT_ONCE = 8
+
+/** O caminho e as pastas acima dele: `a/b/c` dá `a`, `a/b` e `a/b/c`. */
+function withParents(path: string): string[] {
+  const names = path.split('/')
+  return names.map((_, i) => names.slice(0, i + 1).join('/'))
+}
+
+/** Nomes das saídas com `-z` de um comando rodado em lotes. */
+function splitNul(results: readonly RunResult[]): string[] {
+  return results.flatMap((r) => r.stdout.split('\0').filter(Boolean))
+}
+
+/** Recusa que lista os arquivos que seriam sobrescritos, com teto. */
+function overwriteRefusal(files: readonly string[]): Error {
+  const shown = files.slice(0, REFUSED_FILES_SHOWN)
+  if (files.length > shown.length) shown.push(t('core.otherFiles', { count: files.length - shown.length }))
+  return new Error(t('core.overwritten', { files: shown.join('\n') }))
+}
+
+/**
+ * Traduz as recusas conhecidas do git ao trocar de branch ou atualizar (a saída do git vem sempre em inglês).
+ * Fora desses casos devolve o erro original.
+ */
+function explainRefusal(error: unknown): unknown {
+  if (!(error instanceof GitError)) return error
+  // A mensagem pode ter várias seções (alterados e não rastreados), cada uma com os arquivos em linhas recuadas.
+  const files = new Set<string>()
+  let listing = false
+  for (const line of error.stderr.split('\n')) {
+    if (/would be overwritten by (checkout|merge)|would lose untracked files/.test(line)) listing = true
+    else if (listing && /^[\t ]/.test(line)) files.add(line.replace(/^[\t ]+/, ''))
+    else listing = false
+  }
+  if (files.size > 0) return overwriteRefusal([...files])
+  const worktree = /is already (?:used by worktree|checked out) at '(.*)'/.exec(error.stderr)
+  if (worktree) return new Error(t('core.branchInWorktree', { path: worktree[1] }))
+  if (error.stderr.includes('Not possible to fast-forward')) return new Error(t('core.notFastForward'))
+  return error
 }
 
 /** Caminhos por comando git ao resolver vários conflitos: a linha de comando tem limite de tamanho. */
@@ -487,6 +583,20 @@ export class GitRepository implements RepoApi {
 
   private git(args: string[], options?: RunOptions) {
     return runGit(this.root, args, options)
+  }
+
+  /** Remotos do config, do disco (sem processo quando a pasta .git já é conhecida, como depois do `open`). */
+  private remoteNames(): Promise<ReadonlySet<string>> {
+    return this.gitDir().then(readRemoteNames, () => NO_REMOTE_NAMES)
+  }
+
+  /** `splitRemoteRef` com os remotos lidos só quando há mais de um lugar onde cortar. */
+  private async splitRemote(short: string) {
+    return splitRemoteRef(short, hasSeveralSlashes(short) ? await this.remoteNames() : NO_REMOTE_NAMES)
+  }
+
+  private async parseBranchLines(stdout: string): Promise<BranchInfo[]> {
+    return parseBranches(stdout, SLASHED_REMOTE_REF.test(stdout) ? await this.remoteNames() : NO_REMOTE_NAMES)
   }
 
   /**
@@ -611,22 +721,22 @@ export class GitRepository implements RepoApi {
 
   async branches(): Promise<BranchInfo[]> {
     const { stdout } = await this.git(['for-each-ref', `--format=${BRANCH_FORMAT}`, 'refs/heads', 'refs/remotes'])
-    return parseBranches(stdout)
+    return this.parseBranchLines(stdout)
   }
 
   async tags(): Promise<TagInfo[]> {
     const { stdout } = await this.git([
       'for-each-ref',
       '--sort=-creatordate',
-      '--format=%(refname:short)%1f%(objectname)%1f%(*objectname)',
+      '--format=%(refname)%1f%(refname:short)%1f%(objectname)%1f%(*objectname)',
       'refs/tags'
     ])
     return stdout
       .split('\n')
       .filter(Boolean)
       .map((line) => {
-        const [name, sha, peeled] = line.split(FS)
-        return { name, sha: peeled || sha }
+        const [fullRef, short, sha, peeled] = line.split(FS)
+        return tagInfo(fullRef, short, peeled || sha)
       })
   }
 
@@ -635,18 +745,18 @@ export class GitRepository implements RepoApi {
     const format = `${BRANCH_FORMAT}%1f%(*objectname)%1f%(creatordate:unix)`
     const { stdout } = await this.git(['for-each-ref', `--format=${format}`, 'refs/heads', 'refs/remotes', 'refs/tags'])
     const branchLines: string[] = []
-    const tags: { name: string; sha: string; date: number }[] = []
+    const tags: { tag: TagInfo; date: number }[] = []
     for (const line of stdout.split('\n')) {
       if (!line) continue
       const fields = line.split(FS)
       if (fields[0].startsWith('refs/tags/')) {
-        // nome curto, objeto (ou o objeto apontado, se a tag é anotada) e data de criação
-        tags.push({ name: fields[1], sha: fields[8] || fields[2], date: Number(fields[9]) || 0 })
+        // ref, nome curto, objeto (ou o objeto apontado, se a tag é anotada) e data de criação
+        tags.push({ tag: tagInfo(fields[0], fields[1], fields[8] || fields[2]), date: Number(fields[9]) || 0 })
       } else branchLines.push(fields.slice(0, 8).join(FS))
     }
     // Mesma ordem de `tags()`: mais recentes primeiro e, em empate, pelo nome.
-    tags.sort((a, b) => b.date - a.date || (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
-    return { branches: parseBranches(branchLines.join('\n')), tags: tags.map(({ name, sha }) => ({ name, sha })) }
+    tags.sort((a, b) => b.date - a.date || (a.tag.name < b.tag.name ? -1 : a.tag.name > b.tag.name ? 1 : 0))
+    return { branches: await this.parseBranchLines(branchLines.join('\n')), tags: tags.map(({ tag }) => tag) }
   }
 
   async stashes(): Promise<StashInfo[]> {
@@ -686,7 +796,7 @@ export class GitRepository implements RepoApi {
 
   /** Argumentos do `git log` de `log()`: HEAD só entra quando existe (`hasHead`). */
   private logArgs(options: LogOptions, refs: string[], hasHead: boolean): string[] {
-    const args = ['log', `--format=${COMMIT_FORMAT}`, '--topo-order', `-n${options.limit ?? 500}`]
+    const args = ['log', NO_DECORATE, `--format=${COMMIT_FORMAT}`, '--topo-order', `-n${options.limit ?? 500}`]
     // Página seguinte do histórico. Valida antes de ir ao git: um número inválido não pode virar um argumento.
     const skip = Math.floor(options.skip ?? 0)
     if (!(skip >= 0)) throw new Error(`Deslocamento do histórico inválido: ${options.skip}`)
@@ -714,6 +824,7 @@ export class GitRepository implements RepoApi {
     assertRef(sha, 'commit')
     const { stdout } = await this.git([
       'show',
+      NO_DECORATE,
       `--format=${COMMIT_DETAILS_FORMAT}`,
       '-z',
       '--raw',
@@ -1041,15 +1152,236 @@ export class GitRepository implements RepoApi {
     return exitCode === 0
   }
 
+  /** `git checkout` com as recusas conhecidas traduzidas. */
+  private async switchTo(args: string[]): Promise<void> {
+    try {
+      await this.git(['checkout', ...args])
+    } catch (error) {
+      throw explainRefusal(error)
+    }
+  }
+
   async checkout(ref: string): Promise<void> {
     assertRef(ref)
     if (!(await this.refExists(`refs/heads/${ref}`)) && (await this.refExists(`refs/remotes/${ref}`))) {
-      const local = ref.slice(ref.indexOf('/') + 1)
-      if (await this.refExists(`refs/heads/${local}`)) await this.git(['checkout', local, '--'])
-      else await this.git(['checkout', '--track', ref, '--'])
+      const local = (await this.splitRemote(ref))?.branch ?? ref
+      assertRef(local, 'branch')
+      if (await this.refExists(`refs/heads/${local}`)) await this.switchTo([local, '--'])
+      // O nome da local vai explícito: `--track <ref>` cortaria na primeira barra e criaria `remote/x` em `my/remote`.
+      else await this.switchTo(['-b', local, '--track', `refs/remotes/${ref}`, '--'])
       return
     }
-    await this.git(['checkout', ref, '--'])
+    await this.switchTo([ref, '--'])
+  }
+
+  /** A branch em que o HEAD está (`refs/heads/x`); null se destacado. */
+  private async headRef(): Promise<string | null> {
+    const { exitCode, stdout } = await this.git(['symbolic-ref', '-q', 'HEAD'], { okExitCodes: [0, 1] })
+    return exitCode === 0 ? stdout.trim() : null
+  }
+
+  /**
+   * Volta para `origin` depois de uma falha em `branch`. Um hook `post-checkout` que falha faz o `checkout` sair
+   * com erro depois de já ter trocado: só diz que ficou em `branch` se o HEAD continua nela.
+   */
+  private async returnTo(origin: string, branch: string, reason: unknown): Promise<void> {
+    try {
+      await this.switchTo(['--no-overwrite-ignore', origin, '--'])
+    } catch {
+      if ((await this.headRef()) === `refs/heads/${branch}`) throw new Error(`${reasonOf(reason)}\n${t('core.stayedOn', { branch })}`)
+    }
+  }
+
+  /** Commits que só `a` tem (`ahead`) e que só `b` tem (`behind`). */
+  async aheadBehind(a: string, b: string): Promise<{ ahead: number; behind: number }> {
+    assertRef(a)
+    assertRef(b)
+    const { stdout } = await this.git(['rev-list', '--left-right', '--count', `${a}...${b}`, '--'])
+    const [ahead, behind] = stdout.trim().split(/\s+/).map(Number)
+    return { ahead, behind }
+  }
+
+  /**
+   * Troca para a local de `ref` (`remoto/x`), se ainda não for a atual, busca só essa branch e junta o que veio.
+   * Não é `git pull`: este puxaria do upstream de `x`, que pode ser outro remoto. Nunca força, reescreve nem
+   * guarda no stash. Se o git recusar a atualização, volta para onde estava.
+   */
+  async checkoutAndUpdate(ref: string, mode: 'ff' | 'merge'): Promise<OperationResult> {
+    assertRef(ref)
+    const parts = FORBIDDEN_IN_BRANCH.test(ref) ? null : await this.splitRemote(ref)
+    if (!parts) throw new Error(t('core.invalidRef.ref', { ref }))
+    const { remote, branch } = parts
+    assertRef(remote)
+    assertRef(branch, 'branch')
+    if (mode !== 'ff' && mode !== 'merge') throw new Error(t('core.invalidRef.ref', { ref: String(mode) }))
+
+    if ((await this.operationState()).kind !== 'none') throw new Error(t('core.operationPending'))
+    const current = await this.headRef()
+    const origin = current ? current.replace(/^refs\/heads\//, '') : (await this.git(['rev-parse', 'HEAD'])).stdout.trim()
+    // A volta passa a origem ao `checkout`: um HEAD adulterado com nome "-f" viraria opção e descartaria alterações.
+    assertRef(origin, 'branch')
+    const target = `refs/remotes/${ref}`
+    // Destino explícito: num clone `--single-branch` só o FETCH_HEAD seria gravado. O `+` é só da ref de
+    // rastreamento, como no refspec padrão do git; a origem é a ref completa.
+    await this.git(['fetch', '--', remote, `+refs/heads/${branch}:${target}`])
+    const switched = current !== `refs/heads/${branch}`
+    if (switched) {
+      try {
+        await this.switchTo(['--no-overwrite-ignore', branch, '--'])
+      } catch (error) {
+        // Erro que não é recusa conhecida pode vir de um hook `post-checkout`, com a troca já feita.
+        if (error instanceof GitError && (await this.headRef()) === `refs/heads/${branch}`) await this.returnTo(origin, branch, error)
+        throw error
+      }
+    }
+
+    try {
+      // `--no-overwrite-ignore` só vale em avanço rápido; no merge quem protege é esta conferência. No Windows ela roda nos
+      // dois: para o git de lá uma junção é pasta comum, e o arquivo novo do remoto seria gravado através dela, fora do
+      // repositório.
+      if (mode === 'merge' || process.platform === 'win32') await this.assertNothingOverwritten(target)
+      const how = mode === 'ff' ? ['--ff-only', '--no-overwrite-ignore'] : ['--no-edit', '--ff']
+      // No merge, sem seguir pasta renomeada: o git moveria o arquivo novo do remoto para um caminho que a conferência
+      // não olhou, por cima de um ignorado que estivesse lá.
+      const renames = mode === 'merge' ? ['-c', 'merge.directoryRenames=false'] : []
+      // Por `-c`, e não `--no-autostash`, que o git anterior ao 2.27 não conhece.
+      await this.git(['-c', 'merge.autoStash=false', ...renames, 'merge', ...how, target])
+    } catch (error) {
+      // Só disco: distingue o conflito (fica, para resolver) da recusa (volta), sem pagar o `status` na recusa.
+      if ((await this.operationState()).kind !== 'none') return this.conflictResult(error)
+      const refusal = explainRefusal(error)
+      if (switched) await this.returnTo(origin, branch, refusal)
+      throw refusal
+    }
+    return { ok: true, message: mode === 'ff' ? t('core.pullDone') : t('core.mergeDone', { ref }), conflicts: [] }
+  }
+
+  /**
+   * Antes de um merge (e de um avanço rápido no Windows): o que o remoto mexeu não pode cair em cima de um arquivo
+   * fora do índice, porque o merge sobrescreve um ignorado sem avisar. O que está rastreado o próprio git protege.
+   * Custa 1 processo no caso comum e até 4 quando há suspeito no disco.
+   */
+  private async assertNothingOverwritten(target: string): Promise<void> {
+    const { stdout } = await this.git(['diff', '-z', '--name-only', '--no-renames', '--diff-filter=A', 'HEAD', target, '--'])
+    const added = stdout.split('\0').filter(Boolean)
+    const { found, links } = await this.entriesOnDisk(added)
+    if (found.length === 0) return
+    // Sem opção de exclusão, `--others` lista os não rastreados e os ignorados. `icase`: onde o disco não diferencia
+    // maiúsculas, o `Segredo.env` ignorado é o arquivo que o `segredo.env` do remoto sobrescreveria.
+    const untracked = splitNul(
+      await this.gitInBatches(
+        ['--no-literal-pathspecs', 'ls-files', '-z', '--others', '--'],
+        found.map((path) => `:(icase,literal)${path}`)
+      )
+    )
+    const { loose, covered } = await this.looseLinks(links, untracked)
+    if (untracked.length === 0 && loose.length === 0) return
+    // Só conta o que o remoto mexeu desde a base: o que a local deixou de rastrear e o remoto não tocou fica como está.
+    const remoteChanges = splitNul(
+      await this.gitInBatches(
+        ['--literal-pathspecs', 'diff', '-z', '--name-only', '--no-renames', `HEAD...${target}`, '--'],
+        found
+      )
+    )
+    const changed = new Set(remoteChanges.flatMap(withParents))
+    const counting = new Set(found.filter((path) => changed.has(path)).map((path) => path.toLowerCase()))
+    const remote = this.addedByRemote(added, remoteChanges)
+    const linked = new Set(covered.map((path) => path.toLowerCase()))
+    const blocked = [
+      ...untracked.filter((file) => {
+        const parents = withParents(file.toLowerCase())
+        // Dentro de um link que o índice cobre (junção no lugar de pasta rastreada), o ignorado só colide se o remoto
+        // acrescenta o mesmo caminho: sem isso, a pasta inteira travaria o merge por causa de um `build.log` alheio.
+        if (parents.slice(0, -1).some((path) => linked.has(path))) return this.collidesWithAdded(file, remote)
+        return parents.some((path) => counting.has(path))
+      }),
+      ...loose.filter((link) => counting.has(link.toLowerCase()))
+    ]
+    if (blocked.length > 0) throw overwriteRefusal([...new Set(blocked)].sort())
+  }
+
+  /**
+   * O que o remoto acrescenta desde a base, em minúsculas: os caminhos do primeiro diff (o que o remoto traz e a local
+   * não tem) que o segundo diff também mostra como mexidos. A local que deixou de rastrear e o remoto não tocou fica
+   * de fora. `ancestors` são esses caminhos e as pastas deles, para o teste de "dentro dele".
+   */
+  private addedByRemote(added: readonly string[], remoteChanges: readonly string[]): { names: Set<string>; ancestors: Set<string> } {
+    const changed = new Set(remoteChanges.map((path) => path.toLowerCase()))
+    const names = new Set(added.map((path) => path.toLowerCase()).filter((path) => changed.has(path)))
+    return { names, ancestors: new Set([...names].flatMap(withParents)) }
+  }
+
+  /**
+   * Um não rastreado dentro de link coberto só colide com o remoto se ele acrescenta o mesmo caminho, uma pasta-mãe
+   * dele ou algo dentro dele. Em minúsculas, pelos conjuntos de `addedByRemote`: nada de comparar arquivo com arquivo.
+   */
+  private collidesWithAdded(file: string, remote: { names: Set<string>; ancestors: Set<string> }): boolean {
+    const lower = file.toLowerCase()
+    return withParents(lower).some((path) => remote.names.has(path)) || remote.ancestors.has(lower)
+  }
+
+  /**
+   * Links do disco que não estão na lista de não rastreados, divididos em `covered` (o índice cobre: o próprio link
+   * rastreado ou um arquivo rastreado dentro dele) e `loose` (solto). Um link rastreado o git troca sem atravessá-lo.
+   * Uma junção no lugar de pasta com arquivos rastreados é pasta comum para o git do Windows; recusá-la travaria quem
+   * moveu a pasta para outro disco. Um processo, e só se sobrar algum link para perguntar ao índice.
+   */
+  private async looseLinks(links: readonly string[], untracked: readonly string[]): Promise<{ loose: string[]; covered: string[] }> {
+    const listed = new Set(untracked.map((path) => path.toLowerCase()))
+    const candidates = links.filter((link) => !listed.has(link.toLowerCase()))
+    if (candidates.length === 0) return { loose: [], covered: [] }
+    const tracked = splitNul(
+      await this.gitInBatches(
+        ['--no-literal-pathspecs', 'ls-files', '-z', '--'],
+        candidates.map((path) => `:(icase,literal)${path}`)
+      )
+    )
+    const indexed = new Set(tracked.flatMap((file) => withParents(file.toLowerCase())))
+    return {
+      loose: candidates.filter((link) => !indexed.has(link.toLowerCase())),
+      covered: candidates.filter((link) => indexed.has(link.toLowerCase()))
+    }
+  }
+
+  /**
+   * O que no disco está no lugar de cada caminho novo: a primeira pasta-mãe que não é pasta de verdade (arquivo ou
+   * link) ou, se não houver, o próprio caminho quando existe. Não depende de ENOTDIR (o Windows responde ENOENT).
+   * `links` são os de `found` que são link (símbolico ou junção). Cada pasta é conferida uma vez; o custo cresce
+   * com os arquivos novos, não com o repositório. Erro de disco recusa.
+   */
+  private async entriesOnDisk(paths: readonly string[]): Promise<{ found: string[]; links: string[] }> {
+    const look = async (path: string): Promise<'absent' | 'link' | 'folder' | 'other'> => {
+      try {
+        const stats = await lstat(resolveInside(this.root, path))
+        // A junção do Windows aparece como link para o lstat; o teste de link vem antes do de pasta por isso.
+        if (stats.isSymbolicLink()) return 'link'
+        return stats.isDirectory() ? 'folder' : 'other'
+      } catch (error) {
+        const { code } = error as NodeJS.ErrnoException
+        if (code === 'ENOENT' || code === 'ENOTDIR') return 'absent'
+        throw overwriteRefusal([path])
+      }
+    }
+    const folders = new Map<string, ReturnType<typeof look>>()
+    const found = new Set<string>()
+    const links = new Set<string>()
+    const note = (path: string, kind: 'link' | 'folder' | 'other') => {
+      found.add(path)
+      if (kind === 'link') links.add(path)
+    }
+    await mapLimit(paths, DISK_CHECKS_AT_ONCE, async (path) => {
+      for (const dir of withParents(path).slice(0, -1)) {
+        let seen = folders.get(dir)
+        if (!seen) folders.set(dir, (seen = look(dir)))
+        const kind = await seen
+        // Link numa pasta-mãe se comporta como arquivo: o caminho novo não entra por ele.
+        if (kind === 'other' || kind === 'link') note(dir, kind)
+        if (kind !== 'folder') return
+      }
+      const kind = await look(path)
+      if (kind !== 'absent') note(path, kind)
+    })
+    return { found: [...found].sort(), links: [...links].sort() }
   }
 
   private async ensureOnBranch(target: string): Promise<void> {
@@ -1081,7 +1413,9 @@ export class GitRepository implements RepoApi {
   async deleteRemoteBranch(remote: string, name: string): Promise<void> {
     assertRef(remote)
     assertRef(name, 'branch')
-    await this.git(['push', '--delete', '--', remote, name])
+    // `heads/x`, e não o nome curto: com uma tag `x` no remoto ele é ambíguo, e sem a branch apagaria a tag. Também
+    // não `refs/heads/x`: com a ref completa o git dá por apagada uma branch que não existe, em vez de avisar.
+    await this.git(['push', '--delete', '--', remote, `heads/${name}`])
   }
 
   /** Cria uma tag; com mensagem, a tag é anotada. */
@@ -1149,6 +1483,7 @@ export class GitRepository implements RepoApi {
       '--right-only',
       '--no-merges',
       '--topo-order',
+      NO_DECORATE,
       `--format=%m%x1f${COMMIT_FORMAT}`,
       `${target}...${source}`,
       '--'
@@ -1292,7 +1627,9 @@ export class GitRepository implements RepoApi {
   }
 
   async cherryPickBranch(source: string, target: string, options: CherryPickOptions = {}): Promise<OperationResult> {
-    const commits = (await this.branchCommits(source, target)).filter((c) => !c.alreadyApplied)
+    assertRef(target, 'branch')
+    // O alvo é sempre uma branch local: pela ref completa, uma tag de mesmo nome não entra na comparação.
+    const commits = (await this.branchCommits(source, `refs/heads/${target}`)).filter((c) => !c.alreadyApplied)
     if (!commits.length) return { ok: true, message: t('core.nothingToApply', { target, source }), conflicts: [] }
     return this.cherryPickCommits(
       target,
@@ -1666,7 +2003,9 @@ export class GitRepository implements RepoApi {
     }
     // Quais remotes têm URL de envio própria (sem ela, o git mostra a URL de baixar como a de enviar).
     const custom = new Set<string>()
-    const configured = await this.git(['config', '--get-regexp', '^remote\\..*\\.pushurl$']).catch(() => ({ stdout: '' }))
+    // A `url`, que todo remoto tem, entra na consulta só para ela sair com 0 quando não há `pushurl`: sair com 1 conta
+    // como comando com erro no roteiro de ponta a ponta. O código 1 fica aceito para o repositório sem remoto.
+    const configured = await this.git(['config', '--get-regexp', '^remote\\..*\\.(push)?url$'], { okExitCodes: [0, 1] }).catch(() => ({ stdout: '' }))
     for (const line of configured.stdout.split('\n')) {
       const key = /^remote\.(.+)\.pushurl\s/i.exec(line)
       if (key) custom.add(key[1])
@@ -1732,22 +2071,31 @@ export class GitRepository implements RepoApi {
     const branch = options.branch ?? current.branch
     if (!branch) throw new Error(t('core.pushNeedsBranch'))
     assertRef(branch, 'branch')
-    const info = options.branch ? (await this.branches()).find((b) => !b.remote && b.name === branch) : undefined
+    const branches = options.branch ? await this.branches() : []
+    const info = branches.find((b) => !b.remote && b.name === branch)
     if (options.branch && !info) throw new Error(t('core.pushNeedsBranch'))
     const upstream = options.branch ? (info?.upstream ?? null) : current.upstream
+    // Ref completa: com uma tag de mesmo nome, aqui ou no remoto, o nome curto é ambíguo e o git recusa o envio.
+    const source = info?.fullRef ?? `refs/heads/${branch}`
     let args: string[]
     if (remote) {
-      args = ['push', '-u', ...flags, '--', checkRemote(remote, 'x').name, branch]
+      args = ['push', '-u', ...flags, '--', checkRemote(remote, 'x').name, source]
     } else if (!upstream) {
       const { stdout } = await this.git(['remote'])
       const remotes = stdout.split('\n').filter(Boolean)
       if (!remotes.length) throw new Error(t('core.noRemotes'))
       const first = remotes.includes('origin') ? 'origin' : remotes[0]
-      args = ['push', '-u', ...flags, first, branch]
+      args = ['push', '-u', ...flags, '--', first, source]
     } else if (options.branch) {
       // Outra branch que não a atual: o `git push` sem argumentos só serve para a atual.
-      const slash = upstream.indexOf('/')
-      args = ['push', ...flags, '--', upstream.slice(0, slash), `${branch}:${upstream.slice(slash + 1)}`]
+      // A remota lida já diz o remoto e a branch de lá, mesmo quando o nome dela não é `<remoto>/<branch>`.
+      const tracked = branches.find((b) => b.remote && b.name === upstream)
+      const parts = tracked?.remote
+        ? { remote: tracked.remote, branch: tracked.fullRef.slice(`refs/remotes/${tracked.remote}/`.length) }
+        : await this.splitRemote(upstream)
+      // Upstream sem remoto (outra branch local): não há para onde enviar.
+      if (!parts) throw new Error(t('core.invalidRef.ref', { ref: upstream }))
+      args = ['push', ...flags, '--', parts.remote, `${source}:refs/heads/${parts.branch}`]
     } else {
       args = ['push', ...flags]
     }
@@ -1888,7 +2236,7 @@ export class GitRepository implements RepoApi {
     const hasHead = known
       ? known.hasHead
       : (await this.git(['rev-parse', '--verify', '--quiet', 'HEAD'], { okExitCodes: [0, 1] })).exitCode === 0
-    const args = ['log', '--no-renames', '--numstat', `--format=${ANALYTICS_FORMAT}`, '--date-order', `-n${limit + 1}`]
+    const args = ['log', NO_DECORATE, '--no-renames', '--numstat', `--format=${ANALYTICS_FORMAT}`, '--date-order', `-n${limit + 1}`]
     if (scope === 'all') {
       args.push('--branches', '--remotes', '--tags')
       if (hasHead) args.push('HEAD')
@@ -1971,6 +2319,7 @@ export class GitRepository implements RepoApi {
     const { stdout } = await this.git([
       'log',
       '--follow',
+      NO_DECORATE,
       `-n${limit}`,
       `--format=%x1e${COMMIT_FORMAT.replace('%x1e', '')}`,
       '--name-only',

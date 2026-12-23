@@ -97,7 +97,18 @@ export function cleanMessage(text: string): string {
     .trim()
 }
 
-const BASE_ARGS = ['-c', 'core.quotepath=false', '-c', 'color.ui=false', '-c', 'advice.detachedHead=false']
+/**
+ * Opções globais de todo comando; ficam fora de `args`, que começa no subcomando.
+ * `core.warnAmbiguousRefs=true` é o padrão do git, fixado aqui porque a tela conta com ele: com `false` na
+ * configuração do usuário, a tag homônima de uma branch sairia como `x` no `%(refname:short)`, e a tela atingiria a
+ * branch no lugar da tag.
+ */
+const BASE_ARGS = [
+  '-c', 'core.quotepath=false',
+  '-c', 'color.ui=false',
+  '-c', 'advice.detachedHead=false',
+  '-c', 'core.warnAmbiguousRefs=true'
+]
 
 /**
  * Tempo de espera, depois do `exit` do git, por um `close` normal, quando o pedido foi parado (tempo limite ou

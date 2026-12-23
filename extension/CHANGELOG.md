@@ -19,6 +19,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Compare: "Apply whole file" in the menu.
 - The History graph column can be resized by dragging its header border; double-click it to return to automatic width.
 - Commit box: when amending the last commit, "Set author date" and "Set author" rewrite the commit with the date or author you choose.
+- Checking out a remote branch whose local branch is behind or has diverged asks whether to update it (pull) or only switch. Uncommitted files that would be overwritten are listed, and nothing changes.
 
 ### Changed
 
@@ -30,9 +31,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - The buttons above the diff moved into the "Options" submenu of the diff's ⋯ menu.
 - File menus in History, Changes, Files and Compare share the same items, and "Open in editor" is named after the editor in use. The "Open in editor" button left the toolbar.
 - The conflict editor opens only regular files up to 2 MB.
+- In History, a local branch and its remote branch on the same commit now share one label.
 
 ### Fixed
 
+- A branch with the same name as a tag keeps its menu and double-click in History, and merge, push, compare and the other actions use the branch.
+- Remotes with a slash in their name (such as `my/remote`) are shown in full; checking out, updating and deleting their branches works, and so do adding, editing, renaming and removing the remote and choosing it in the push dialog.
+- A tag with the same name as a branch is listed by its own name, and deleting it, checking it out, comparing it and creating a branch from it use the tag.
+- History branch labels work when your git configuration sets `log.decorate` to `full`.
 - A renamed file with a small edit now shows only the changed lines, not the whole file as new, in Changes (staged), Compare and the file history.
 - The diff window now opens the whole file when "Whole file" is turned on in Settings.
 - Clicking "Uncommitted changes" in History updates the file panel.

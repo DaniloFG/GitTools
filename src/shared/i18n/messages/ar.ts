@@ -393,6 +393,13 @@ export const ar: Messages = {
     }
   },
   actions: {
+    switchBranch: {
+      distance: '{local}: متقدّم بـ {ahead} ومتأخّر بـ {behind} عن {ref}.',
+      ahead: { one: '{local} متقدّم عن {ref} بإيداع واحد.', two: '{local} متقدّم عن {ref} بإيداعين.', few: '{local} متقدّم عن {ref} بـ {count} إيداعات.', many: '{local} متقدّم عن {ref} بـ {count} إيداعًا.', other: '{local} متقدّم عن {ref} بـ {count} إيداع.' },
+      switchPull: 'انتقال وتحديث (pull)',
+      switchOnly: 'انتقال فقط',
+      pull: 'تحديث (pull)'
+    },
     editMessage: {
       title: 'تعديل رسالة آخر إيداع',
       subject: 'العنوان',
@@ -1089,6 +1096,12 @@ export const ar: Messages = {
     reverted: 'تم التراجع عن الإيداع {sha}.',
     fetchDone: 'اكتمل الجلب.',
     pullDone: 'اكتمل السحب.',
+    overwritten: 'ستُستبدل هذه الملفات. أودعها أو خبّئها أو انقلها أولًا:\n{files}',
+    otherFiles: { one: 'وملف آخر', two: 'وملفان آخران', few: 'و{count} ملفات أخرى', many: 'و{count} ملفًا آخر', other: 'و{count} ملف آخر' },
+    branchInWorktree: 'الفرع مفتوح بالفعل في شجرة العمل {path}',
+    notFastForward: 'يتعذّر التقديم السريع: تباعد الفرعان.',
+    stayedOn: 'تعذّر الرجوع: بقيت على الفرع {branch}.',
+    operationPending: 'أكمل العملية الجارية أو ألغِها قبل التحديث.',
     pushNeedsBranch: 'انتقل إلى فرع لتتمكن من الدفع.',
     noRemotes: 'لا توجد مستودعات بعيدة مُعدّة لهذا المستودع.',
     pushDone: 'اكتمل الدفع.',
