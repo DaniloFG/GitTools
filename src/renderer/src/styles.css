@@ -830,6 +830,10 @@ body.resizing * {
   flex-shrink: 10;
   min-width: 28px;
 }
+/* 46 px: dois segmentos com padding e borda (~14 px cada) não podem vazar sobre a etiqueta vizinha. */
+.commit-main > .ref-group {
+  min-width: 46px;
+}
 .commit-main > .ref {
   overflow: hidden;
   text-overflow: ellipsis;
