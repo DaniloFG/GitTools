@@ -176,23 +176,28 @@ export default {
     // (busca) a pesquisa põe a ref que casa na segunda vaga. Com a busca ativa, a lista mostra só o commit que casa.
     // Antes de (d), para o HEAD ainda estar em main. A volta da lista é esperada por condição.
     const linhasAntes = await app.page.locator('.commit-row').count()
+    // Volta ao estado de (a): os mesmos rótulos e a mesma dica da linha, e o mesmo número de linhas da lista.
+    const igualAoInicio = (e) => JSON.stringify(e.rotulos) === JSON.stringify(muitas.rotulos) && JSON.stringify(e.dica) === JSON.stringify(muitas.dica)
     await app.page.locator('#history-search').fill('ramo-150')
     const busca150 = await linhaCom(ids.discount, (e) => e.rotulos.includes('ramo-150'), 'linha de ramo-150 visível na busca')
     expect.igual(busca150.rotulos.length, 2, 'etiquetas visíveis na busca ramo-150')
     expect.igual(busca150.mais, '+198', 'refs escondidas na busca ramo-150')
     await app.page.locator('#history-search').fill('')
-    await linhaCom(ids.discount, (e) => !e.rotulos.includes('ramo-150'), 'linha sem ramo-150 depois de limpar a busca')
+    await linhaCom(ids.discount, igualAoInicio, 'linha igual à de antes da busca ramo-150')
     await expect.pagina((n) => document.querySelectorAll('.commit-row').length === n, linhasAntes, 'lista com o mesmo número de linhas de antes da busca')
 
-    await app.page.locator('#history-search').fill('ramo-1')
-    const busca1 = await linhaCom(ids.discount, (e) => e.rotulos.length === 2 && e.rotulos.every((r) => typeof r === 'string' && r.startsWith('ramo-1')), 'duas etiquetas da busca ramo-1')
-    expect.igual(busca1.mais, '+198', 'refs escondidas na busca ramo-1')
-    expect.igual(busca1.dica.length, 21, 'linhas da dica na busca ramo-1')
-    expect.igual(busca1.dica.at(-1), 'and 178 more', 'última linha da dica na busca ramo-1')
-    expect.verdadeiro(busca1.dica.slice(0, -1).every((n) => n.startsWith('ramo-1')), `nomes da dica na busca ramo-1 (vagas de busca primeiro): ${busca1.dica}`)
+    // Termo `ramo-0`: casa com os refs do fim da ordem mostrada (sem busca, a dica de (a) começa por ramo-199...). A
+    // conferência abaixo prova que, sem busca, a dica não é toda ramo-0; logo, se for toda ramo-0 com a busca, foi ela.
+    expect.verdadeiro(muitas.dica.slice(0, -1).some((n) => !n.startsWith('ramo-0')), `sem busca a dica (a) já era toda ramo-0, a busca não prova nada: ${muitas.dica}`)
+    await app.page.locator('#history-search').fill('ramo-0')
+    const busca0 = await linhaCom(ids.discount, (e) => e.rotulos.length === 2 && e.rotulos.every((r) => typeof r === 'string' && r.startsWith('ramo-0')), 'duas etiquetas da busca ramo-0')
+    expect.igual(busca0.mais, '+198', 'refs escondidas na busca ramo-0')
+    expect.igual(busca0.dica.length, 21, 'linhas da dica na busca ramo-0')
+    expect.igual(busca0.dica.at(-1), 'and 178 more', 'última linha da dica na busca ramo-0')
+    expect.verdadeiro(busca0.dica.slice(0, -1).every((n) => n.startsWith('ramo-0')), `nomes da dica na busca ramo-0 (vagas de busca primeiro): ${busca0.dica}`)
     await app.page.locator('#history-search').fill('')
-    await linhaCom(ids.discount, (e) => !e.rotulos.some((r) => typeof r === 'string' && r.startsWith('ramo-1')), 'linha sem ramo-1xx depois de limpar a busca ramo-1')
-    await expect.pagina((n) => document.querySelectorAll('.commit-row').length === n, linhasAntes, 'lista com o mesmo número de linhas depois da busca ramo-1')
+    await linhaCom(ids.discount, igualAoInicio, 'linha igual à de antes da busca ramo-0')
+    await expect.pagina((n) => document.querySelectorAll('.commit-row').length === n, linhasAntes, 'lista com o mesmo número de linhas depois da busca ramo-0')
 
     // (d) o menu do +N tem o checkout de uma escondida; ao fazê-lo, ela vira a atual, e a linha segue com duas e "+198".
     const escondida = muitas.dica[0]

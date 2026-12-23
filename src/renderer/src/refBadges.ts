@@ -93,6 +93,9 @@ function corta<T>(xs: readonly T[], max: number, peso: (x: T) => number): T[] {
 /** Tag sai como na etiqueta (`⌂ v1`); o resto, como está (remota, com o nome completo). */
 const nomeDe = (ref: string) => (ref.startsWith('tag: ') ? `⌂ ${ref.slice(5)}` : ref)
 
+/** Refs cruas de um item: a própria e as das remotas do grupo. */
+const nomes = (item: RefItem) => [item.ref, ...(item.remotes ?? []).map((s) => s.name)]
+
 /**
  * Corta a linha no teto. Peso menor fica: quem casa com mais termos da pesquisa primeiro; no empate, local (0),
  * remota ou desconhecida (1), tag (2). Fixos e a upstream da local acompanhada ficam sempre. `hidden` conta refs
@@ -109,28 +112,16 @@ export function limitRefs(items: readonly RefItem[], branches: ReadonlyMap<strin
     return tipo - casa * 3
   }
   // O grupo vale pelo melhor entre a local e as remotas.
-  const pesoItem = (item: RefItem) => (fixo(item.ref) ? PRIMEIRO : (item.remotes ?? []).reduce((menor, s) => Math.min(menor, pesoDe(s.name)), pesoDe(item.ref)))
-  const mantidos = new Set(corta(items, MAX_ITEMS, pesoItem))
-  const visible: RefItem[] = []
-  const escondidos: { nome: string; peso: number }[] = []
-  const esconde = (ref: string) => escondidos.push({ nome: nomeDe(ref), peso: pesoDe(ref) })
-  for (const item of items) {
+  const pesoItem = (item: RefItem) => (fixo(item.ref) ? PRIMEIRO : Math.min(...nomes(item).map(pesoDe)))
+  const visible = corta(items, MAX_ITEMS, pesoItem).map((item) => {
     const remotes = item.remotes ?? []
-    if (!mantidos.has(item)) {
-      esconde(item.ref)
-      for (const s of remotes) esconde(s.name)
-      continue
-    }
-    if (remotes.length <= MAX_REMOTES) {
-      visible.push(item)
-      continue
-    }
+    if (remotes.length <= MAX_REMOTES) return item
     // A upstream da local acompanhada entra sempre; a outra vaga vai a quem casa com mais, depois à ordem do git.
     const acompanhada = branches.get(refName(item.ref))?.upstream
-    const ficam = corta(remotes, MAX_REMOTES, (s) => (s.name === acompanhada ? PRIMEIRO : pesoDe(s.name)))
-    const fica = new Set(ficam)
-    visible.push({ ref: item.ref, remotes: ficam })
-    for (const s of remotes) if (!fica.has(s)) esconde(s.name)
-  }
-  return { visible, hidden: escondidos.length, names: corta(escondidos, MAX_NAMES, (e) => e.peso).map((e) => e.nome) }
+    return { ref: item.ref, remotes: corta(remotes, MAX_REMOTES, (s) => (s.name === acompanhada ? PRIMEIRO : pesoDe(s.name))) }
+  })
+  // Escondida é a ref crua que não aparece entre as visíveis (vale para item inteiro e para remota cortada).
+  const mostradas = new Set(visible.flatMap(nomes))
+  const escondidas = items.flatMap(nomes).filter((n) => !mostradas.has(n))
+  return { visible, hidden: escondidas.length, names: corta(escondidas, MAX_NAMES, pesoDe).map(nomeDe) }
 }
