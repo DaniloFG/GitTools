@@ -602,7 +602,7 @@ const CommitRow = memo(function CommitRow({ commit, row, pos, selected, open, te
           case 'subject':
             return (
               <div key={column} className="commit-main">
-                <RefBadges refs={commit.refs} color={row.color} branchByName={branchByName} handlers={handlers} />
+                <RefBadges refs={commit.refs} color={row.color} branchByName={branchByName} handlers={handlers} query={query} />
                 <span className="commit-subject">
                   <Highlight text={commit.subject} query={query} />
                 </span>
@@ -943,9 +943,10 @@ function CommitFiles({
   )
 }
 
-function RefBadges({ refs, color, branchByName, handlers }: { refs: string[]; color: number; branchByName: ReadonlyMap<string, BranchInfo>; handlers: React.RefObject<RowHandlers> }) {
+function RefBadges({ refs, color, branchByName, handlers, query }: { refs: string[]; color: number; branchByName: ReadonlyMap<string, BranchInfo>; handlers: React.RefObject<RowHandlers>; query: string }) {
   // Teto de etiquetas por linha: sem ele, um commit com 200 refs monta 200 nós que o `overflow: hidden` esconde.
-  const { visible, hidden, names } = limitRefs(groupRefs(refs, branchByName))
+  // A pesquisa escolhe quais ficam, para a ref que casa não sumir atrás do teto.
+  const { visible, hidden, names } = limitRefs(groupRefs(refs, branchByName), branchByName, query)
   // A dica do `+N` lista os nomes escondidos; a última linha diz quantos faltam além deles.
   const faltam = hidden - names.length
   const dica = faltam > 0 ? `${names.join('\n')}\n${t('history.badge.more', { count: faltam })}` : names.join('\n')

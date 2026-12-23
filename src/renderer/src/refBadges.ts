@@ -1,6 +1,7 @@
 // Agrupa as etiquetas de um commit: a branch local e as remotas que apontam para o mesmo commit viram um rótulo só.
 // Sem React e sem git: decide só com as branches que já foram lidas (o `Map` da lista de branches).
 import type { BranchInfo } from '../../shared/types'
+import { refName } from './graph'
 
 /** Um segmento remoto do grupo. `name` é o nome completo da branch remota (`origin/main`); `label` é o que aparece. */
 export interface RefSegment {
@@ -74,35 +75,49 @@ export const MAX_REMOTES = 2
 /** Nomes listados na dica do `+N`; além deles, a dica diz só quantos faltam. */
 export const MAX_NAMES = 20
 
-/** HEAD destacado ou a branch atual: nunca some da linha, mesmo com o teto cheio. */
+/** HEAD destacado ou a branch atual: sempre fica, mesmo com o teto cheio. */
 const fixo = (ref: string) => ref === 'HEAD' || ref.startsWith('HEAD -> ')
 
+/** Peso da upstream e dos fixos: menor que qualquer outro, então nunca é cortado. */
+const PRIMEIRO = -1e9
+
+/** Os `max` de menor peso, na ordem da lista (empate: a ordem do git). Sem corte, a lista copiada. Só ordena quando corta. */
+function corta<T>(xs: readonly T[], max: number, peso: (x: T) => number): T[] {
+  if (xs.length <= max) return [...xs]
+  const pesos = xs.map(peso)
+  const ordem = xs.map((_, i) => i).sort((a, b) => pesos[a] - pesos[b])
+  const fica = new Set(ordem.slice(0, max))
+  return xs.filter((_, i) => fica.has(i))
+}
+
+/** Tag sai como na etiqueta (`⌂ v1`); o resto, como está (remota, com o nome completo). */
+const nomeDe = (ref: string) => (ref.startsWith('tag: ') ? `⌂ ${ref.slice(5)}` : ref)
+
 /**
- * Corta a linha no teto de etiquetas. Os fixos entram sempre e ocupam vagas; as que sobram vão aos primeiros
- * itens, na ordem. Grupo com mais de MAX_REMOTES remotas fica com as primeiras e as outras são escondidas.
- * `hidden` conta refs (não itens), e `names` são os nomes escondidos para a dica. Linear, sem mutar a entrada.
+ * Corta a linha no teto. Peso menor fica: quem casa com mais termos da pesquisa primeiro; no empate, local (0),
+ * remota ou desconhecida (1), tag (2). Fixos e a upstream da local acompanhada ficam sempre. `hidden` conta refs
+ * (não itens); `names` é a dica do `+N`, na ordem da linha. Sem corte, nem a pesquisa nem o mapa são lidos.
  */
-export function limitRefs(items: readonly RefItem[]): { visible: RefItem[]; hidden: number; names: string[] } {
-  let vagas = MAX_ITEMS
-  for (const item of items) if (fixo(item.ref)) vagas--
-  const visible: RefItem[] = []
-  const names: string[] = []
-  let hidden = 0
-  // O nome só entra na dica até o teto; o que sobra vira a linha "e mais N" no desenho.
-  const esconde = (nome: string) => {
-    hidden++
-    if (names.length < MAX_NAMES) names.push(nome)
+export function limitRefs(items: readonly RefItem[], branches: ReadonlyMap<string, BranchInfo>, query = ''): { visible: RefItem[]; hidden: number; names: string[] } {
+  if (items.length <= MAX_ITEMS && items.every((item) => (item.remotes?.length ?? 0) <= MAX_REMOTES)) return { visible: [...items], hidden: 0, names: [] }
+  const termos = query.toLowerCase().split(/\s+/).filter(Boolean)
+  const pesoDe = (ref: string) => {
+    const nome = refName(ref).toLowerCase()
+    const casa = termos.filter((t) => nome.includes(t)).length
+    // Tag nunca é procurada no mapa: o nome dela não é de branch.
+    const tipo = ref.startsWith('tag: ') ? 2 : branches.get(ref)?.remote === null ? 0 : 1
+    return tipo - casa * 3
   }
+  // O grupo vale pelo melhor entre a local e as remotas.
+  const pesoItem = (item: RefItem) => (fixo(item.ref) ? PRIMEIRO : (item.remotes ?? []).reduce((menor, s) => Math.min(menor, pesoDe(s.name)), pesoDe(item.ref)))
+  const mantidos = new Set(corta(items, MAX_ITEMS, pesoItem))
+  const visible: RefItem[] = []
+  const escondidos: { nome: string; peso: number }[] = []
+  const esconde = (ref: string) => escondidos.push({ nome: nomeDe(ref), peso: pesoDe(ref) })
   for (const item of items) {
     const remotes = item.remotes ?? []
-    let mostra = fixo(item.ref)
-    if (!mostra && vagas > 0) {
-      vagas--
-      mostra = true
-    }
-    if (!mostra) {
-      // Tag sai como na etiqueta (`⌂ v1`); remota, com o nome completo (`origin/main`).
-      esconde(item.ref.startsWith('tag: ') ? `⌂ ${item.ref.slice(5)}` : item.ref)
+    if (!mantidos.has(item)) {
+      esconde(item.ref)
       for (const s of remotes) esconde(s.name)
       continue
     }
@@ -110,8 +125,12 @@ export function limitRefs(items: readonly RefItem[]): { visible: RefItem[]; hidd
       visible.push(item)
       continue
     }
-    visible.push({ ref: item.ref, remotes: remotes.slice(0, MAX_REMOTES) })
-    for (const s of remotes.slice(MAX_REMOTES)) esconde(s.name)
+    // A upstream da local acompanhada entra sempre; a outra vaga vai a quem casa com mais, depois à ordem do git.
+    const acompanhada = branches.get(refName(item.ref))?.upstream
+    const ficam = corta(remotes, MAX_REMOTES, (s) => (s.name === acompanhada ? PRIMEIRO : pesoDe(s.name)))
+    const fica = new Set(ficam)
+    visible.push({ ref: item.ref, remotes: ficam })
+    for (const s of remotes) if (!fica.has(s)) esconde(s.name)
   }
-  return { visible, hidden, names }
+  return { visible, hidden: escondidos.length, names: corta(escondidos, MAX_NAMES, (e) => e.peso).map((e) => e.nome) }
 }
