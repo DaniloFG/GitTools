@@ -23,16 +23,13 @@ import {
   type View,
   type WorkspaceApi
 } from './context'
-import { ChangesView } from './components/ChangesView'
 import { CommitPanes, type FileFocus, type WipFocus } from './components/CommitDetails'
 import { CommitList } from './components/CommitList'
 import { ContextMenu, type MenuItem, type MenuState } from './components/ContextMenu'
 // Só tipos: a tela de diálogos é carregada sob demanda (ver lazyScreens.ts).
 import type { ConfirmRequest, DialogScope, DialogState } from './components/Dialogs'
-import { CherryPickStudio, CloneDialog, CompareView, ConflictsScreen, Dashboards, DialogHost, RebaseEditor, SettingsCenter, ShortcutsHelp, Tour } from './lazyScreens'
+import { CherryPickStudio, ChangesView, CloneDialog, CompareView, ConflictsScreen, Dashboards, DialogHost, FilesPanes, GitLogView, preloadWorkScreensLater, RebaseEditor, SettingsCenter, ShortcutsHelp, Tour } from './lazyScreens'
 import type { TourProps } from './components/Tour'
-import { FilesPanes } from './components/FilesView'
-import { GitLogView } from './components/GitLogView'
 import { KeyboardShortcuts } from './components/KeyboardShortcuts'
 import { ConflictFlowProvider, type ConflictFocus } from './components/ConflictFlow'
 import { OperationBanner } from './components/OperationBanner'
@@ -831,6 +828,11 @@ function RepoView({ repo, several, workspace, settings, onSummary, notify, appMo
   /** Chamadas presas a este repositório: uma leitura em andamento nunca termina no repositório de outra aba. */
   const gitOn = useMemo(() => gitFor(repo.root), [repo.root])
   const [data, setData] = useState<RepoData | null>(() => session.data)
+  const hasData = data !== null
+  // Com os dados, a primeira tela já pode ser desenhada: as telas de trabalho baixam com o navegador livre.
+  useEffect(() => {
+    if (hasData) preloadWorkScreensLater()
+  }, [hasData])
   const [changesMode] = useLayout<ChangesMode>('pref.changesMode', parseChangesMode)
   const [scope, setScope] = useState<HistoryScope>(() => session.ui.scope)
   const [selected, setSelected] = useState<string[]>(() => session.ui.selected)
@@ -1453,10 +1455,14 @@ function RepoView({ repo, several, workspace, settings, onSummary, notify, appMo
         <CommitPanesPane locale={locale} selected={selected} focus={fileFocus} wip={wipFocus} />
       </WhenShown>
       <WhenShown views={CHANGES_VIEWS}>
-        <ChangesViewPane locale={locale} />
+        <Suspense fallback={null}>
+          <ChangesViewPane locale={locale} />
+        </Suspense>
       </WhenShown>
       <WhenShown views={FILES_VIEWS}>
-        <FilesPanesPane locale={locale} path={filePath} onPath={setFilePath} />
+        <Suspense fallback={null}>
+          <FilesPanesPane locale={locale} path={filePath} onPath={setFilePath} />
+        </Suspense>
       </WhenShown>
       <WhenShown views={COMPARE_VIEWS}>
         <Suspense fallback={null}>
@@ -1464,7 +1470,9 @@ function RepoView({ repo, several, workspace, settings, onSummary, notify, appMo
         </Suspense>
       </WhenShown>
       <PaneSlot id="gitlog">
-        <GitLogViewPane locale={locale} />
+        <Suspense fallback={null}>
+          <GitLogViewPane locale={locale} />
+        </Suspense>
       </PaneSlot>
       {tourOpen && (
         <Suspense fallback={null}>
