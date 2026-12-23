@@ -1176,8 +1176,11 @@ export class GitRepository implements RepoApi {
       if (mode === 'merge') await this.assertNothingOverwritten(target)
       // `--no-overwrite-ignore` só vale em avanço rápido; no merge quem protege é a conferência acima.
       const how = mode === 'ff' ? ['--ff-only', '--no-overwrite-ignore'] : ['--no-edit', '--ff']
+      // No merge, sem seguir pasta renomeada: o git moveria o arquivo novo do remoto para um caminho que a conferência
+      // não olhou, por cima de um ignorado que estivesse lá.
+      const renames = mode === 'merge' ? ['-c', 'merge.directoryRenames=false'] : []
       // Por `-c`, e não `--no-autostash`, que o git anterior ao 2.27 não conhece.
-      await this.git(['-c', 'merge.autoStash=false', 'merge', ...how, target])
+      await this.git(['-c', 'merge.autoStash=false', ...renames, 'merge', ...how, target])
     } catch (error) {
       // Só disco: distingue o conflito (fica, para resolver) da recusa (volta), sem pagar o `status` na recusa.
       if ((await this.operationState()).kind !== 'none') return this.conflictResult(error)

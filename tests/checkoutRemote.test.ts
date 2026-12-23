@@ -345,6 +345,20 @@ describe('checkoutAndUpdate', () => {
       expect(readdirSync(outside)).toEqual([])
     })
 
+    it('pasta renomeada na local: o arquivo novo do remoto fica no caminho dele e o ignorado não se perde', async () => {
+      const t = await withRemote()
+      await t.publish({ 'd/um.txt': lines('a', 'b', 'c') })
+      await t.repo.checkoutAndUpdate('origin/x', 'ff')
+      await t.git('mv', 'd', 'e')
+      await t.git('commit', '-q', '-m', 'renomeia a pasta')
+      t.exclude('e/novo.txt')
+      t.write('e/novo.txt', 'meu\n')
+      await t.publish({ 'd/novo.txt': 'do remoto\n' })
+
+      expect((await t.repo.checkoutAndUpdate('origin/x', 'merge')).ok).toBe(true)
+      expect(workingFiles(t.dir)).toMatchObject({ 'e/novo.txt': 'meu\n', 'd/novo.txt': 'do remoto\n' })
+    })
+
     it('nome com caracteres de padrão do git é só um nome', async () => {
       const t = await withRemote()
       await t.commitLocal({ 'local.txt': 'l\n' })
