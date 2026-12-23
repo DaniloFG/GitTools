@@ -261,6 +261,26 @@ const refused: Case[] = [
     run: (t) => t.repo.rebase('topic', 'main')
   },
   {
+    // Com o HEAD na `main`, nenhum commit do intervalo mexe no arquivo: ele já vinha na árvore de onde a `topic` saiu.
+    name: 'rebase que recria os merges de outra branch, com o arquivo só na árvore antiga dela',
+    arrange: async (t) => {
+      await t.commit('cria', { [ITEM]: 'da main\n' })
+      await t.git('checkout', '-q', '-b', 'side')
+      await t.commit('na side', { 'side.txt': 's\n' })
+      await t.git('checkout', '-q', 'main')
+      await t.commit('depois', { 'depois.txt': 'd\n' })
+      await t.git('checkout', '-q', '-b', 'topic')
+      await t.commit('na topic', { 'topic.txt': 't\n' })
+      await t.git('merge', '-q', '--no-ff', '--no-edit', 'side')
+      await t.git('checkout', '-q', 'main')
+      await t.git('rm', '-q', '-r', 'cache')
+      await t.git('commit', '-q', '-m', 'apaga')
+      await t.git('config', 'rebase.rebaseMerges', 'true')
+      removeCache(t)
+    },
+    run: (t) => t.repo.rebase('topic', 'main')
+  },
+  {
     name: 'rebase interativo (autostash) com a pasta só tirada do índice',
     arrange: async (t) => {
       await forked(t, true)
@@ -613,6 +633,37 @@ describe('junção no lugar de uma pasta rastreada: as outras operações seguem
         await run(t).catch(() => undefined)
         expect(existsSync(join(outside, 'dois.txt'))).toBe(false)
       }
+    })
+  }
+})
+
+// A configuração vem do repositório, que é hostil: um `diff` que morre por causa dela não pode virar passagem livre.
+describe('junção no caminho de um arquivo novo: conferência que falha por configuração inválida', () => {
+  const operations: { name: string; run: (t: Remote, sha: string) => Promise<unknown> }[] = [
+    { name: 'checkout', run: (t) => t.repo.checkout('x') },
+    { name: 'createBranch', run: (t, sha) => t.repo.createBranch('nova', sha, true) },
+    { name: 'reset hard', run: (t, sha) => t.repo.resetTo(sha, 'hard') },
+    { name: 'merge', run: (t) => t.repo.merge('x') },
+    { name: 'rebase', run: (t) => t.repo.rebase('main', 'x') }
+  ]
+
+  for (const { name, run } of operations) {
+    it(`${name}: nada é gravado do lado de fora`, async (ctx) => {
+      const { t, outside } = await withJunction(ctx)
+      const sha = await t.rev('x')
+      const head = await t.rev('HEAD')
+      await t.git('config', 'diff.orderFile', 'nao-existe')
+
+      const failed = await run(t, sha).then(
+        () => false,
+        () => true
+      )
+
+      expect(workingFiles(outside)).toEqual({})
+      if (process.platform !== 'win32') return
+      expect(failed).toBe(true)
+      expect(await t.rev('HEAD')).toBe(head)
+      expect(lstatSync(join(t.dir, 'cache')).isSymbolicLink()).toBe(true)
     })
   }
 })

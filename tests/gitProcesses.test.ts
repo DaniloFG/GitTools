@@ -510,7 +510,7 @@ describe('GitRepository: processos git das operações que gravam na pasta de tr
     {
       name: 'rebase',
       run: async (t) => () => t.repo.rebase('x', 'origin/x'),
-      expected: [...HEAD_CHECK, ...SWITCH_CHECK, ...LOG_CHECK, 'rebase']
+      expected: [...HEAD_CHECK, ...SWITCH_CHECK, ...LOG_CHECK, ...SWITCH_CHECK, 'rebase']
     },
     {
       name: 'rebase interativo',

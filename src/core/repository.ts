@@ -138,7 +138,8 @@ const isBinary = (buffer: Buffer): boolean => buffer.subarray(0, 8000).includes(
 
 /** Saída 1 é uma resposta ("não"), e não um erro. */
 const ONE_IS_NO: RunOptions = { okExitCodes: [0, 1] }
-const VERIFY_HEAD = ['rev-parse', '--verify', '--quiet', 'HEAD']
+const VERIFY = ['rev-parse', '--verify', '--quiet']
+const VERIFY_HEAD = [...VERIFY, 'HEAD']
 /** Refs de um `log` de todo o histórico; HEAD só entra quando existe. */
 const allRefs = (hasHead: boolean): string[] => ['--branches', '--remotes', '--tags', ...(hasHead ? ['HEAD'] : [])]
 
@@ -429,6 +430,8 @@ const NO_REMOTE_NAMES: ReadonlySet<string> = new Set()
 
 /** Ref completa de uma branch: sem ambiguidade com tag de mesmo nome. */
 const branchRef = (name: string) => `refs/heads/${name}`
+/** O nome curto de uma ref de branch; o que não é uma fica como está. */
+const shortBranch = (ref: string) => ref.replace(/^refs\/heads\//, '')
 
 /** A ref sem o prefixo de branch local ou remota. */
 const branchName = (fullRef: string) => fullRef.replace(/^refs\/(heads|remotes)\//, '')
@@ -506,6 +509,9 @@ const asLines = (items: readonly string[]) => items.map((item) => `${item}\n`).j
 /** Só o git do Windows atravessa junção. Função, e não constante: os testes trocam a plataforma em execução. */
 const onWindows = () => process.platform === 'win32'
 
+/** Só os caminhos, inteiros (`-z`) e com a renomeação como remoção e criação: os dois lados contam. */
+const ONLY_NAMES = ['-z', '--name-only', '--no-renames']
+
 /**
  * `log` que só lista os caminhos tocados, com as revisões pela entrada padrão. A configuração do usuário não muda a
  * saída: sem isso o merge ou o commit raiz sairiam vazios, e o texto da assinatura grudaria num nome. Sem teto, porque
@@ -518,9 +524,7 @@ const TOUCHED_ARGS = [
   '--root',
   '--no-show-signature',
   '--format=',
-  '--name-only',
-  '-z',
-  '--no-renames',
+  ...ONLY_NAMES,
   '--ignore-missing',
   '--stdin'
 ]
@@ -1213,6 +1217,10 @@ export class GitRepository implements RepoApi {
     return this.exitsZero(['show-ref', '--verify', '--quiet', ref])
   }
 
+  private isCommit(rev: string): Promise<boolean> {
+    return this.exitsZero([...VERIFY, `${rev}^{commit}`])
+  }
+
   /**
    * `git checkout` com as recusas conhecidas traduzidas. `target` é o que a troca vai pôr no disco, para a conferência
    * de junção: a ref completa quando é branch, porque o `checkout` prefere a branch e o `diff` prefere a tag homônima.
@@ -1286,7 +1294,7 @@ export class GitRepository implements RepoApi {
 
     if ((await this.operationState()).kind !== 'none') throw failure('core.operationPending')
     const current = await this.headRef()
-    const origin = current ? current.replace(/^refs\/heads\//, '') : (await this.output(['rev-parse', 'HEAD'])).trim()
+    const origin = current ? shortBranch(current) : (await this.output(['rev-parse', 'HEAD'])).trim()
     // A volta passa a origem ao `checkout`: um HEAD adulterado com nome "-f" viraria opção e descartaria alterações.
     assertRef(origin, 'branch')
     const target = `refs/remotes/${ref}`
@@ -1360,7 +1368,7 @@ export class GitRepository implements RepoApi {
 
   /** Caminhos que o segundo lado de `revs` tem e o primeiro não; com `AD`, também os que só o primeiro tem. */
   private async addedPaths(revs: string[], options: string[] = [], filter: 'A' | 'AD' = 'A'): Promise<string[]> {
-    const args = ['diff', ...options, '-z', '--name-only', '--no-renames', `--diff-filter=${filter}`, ...revs, '--']
+    const args = ['diff', ...options, ...ONLY_NAMES, `--diff-filter=${filter}`, ...revs, '--']
     return nulFields(await this.output(args))
   }
 
@@ -1371,7 +1379,7 @@ export class GitRepository implements RepoApi {
    * o que a local deixou de rastrear e o outro lado não tocou: erra para o lado que não perde arquivo.
    */
   private async changedSinceBase(target: string, paths: readonly string[]): Promise<string[] | null> {
-    const prefix = [LITERAL, 'diff', '-z', '--name-only', '--no-renames', `HEAD...${target}`, '--']
+    const prefix = [LITERAL, 'diff', ...ONLY_NAMES, `HEAD...${target}`, '--']
     const results = await this.gitInBatches(prefix, paths)
     return results.some((r) => r.stderr.includes('multiple merge bases')) ? null : splitNul(results)
   }
@@ -1395,10 +1403,11 @@ export class GitRepository implements RepoApi {
         // HEAD sem commit: o índice faz de origem. Só nesse caso, porque com HEAD ele acusaria o que foi só tirado dele.
         written = await this.addedPaths([target], ['--cached', '-R'])
       } catch (failure) {
-        if (!(failure instanceof GitError)) throw failure
+        // Falhou com um commit de verdade: é a configuração do repositório, e seguir seria não conferir.
+        if (await this.isCommit(target)) throw failure
         // `target` não é um commit, e quem dá a mensagem é o git. Antes, os palpites dele na troca.
         if (check === 'merge' || check === 'tree') return
-        const name = target.replace(/^refs\/heads\//, '')
+        const name = shortBranch(target)
         // Sem a branch, o git ainda pode ler o nome curto como tag ou sha.
         if (name !== target) return this.assertNoLooseLinks(name, check)
         // Com glob não é nome de branch, e o padrão abaixo casaria com refs alheias.
@@ -1461,17 +1470,15 @@ export class GitRepository implements RepoApi {
 
   /**
    * Só no Windows: o `reset --hard`, o pedido e o que o autostash e o `stash` fazem por dentro, recria o que `commit` tem e
-   * o índice não, mesmo o que foi só tirado dele. Sem commit no HEAD ou com sha inválido não recusa: o git dá a mensagem.
+   * o índice não, mesmo o que foi só tirado dele. Sem commit no HEAD ou com sha inválido não recusa: o git dá a
+   * mensagem. Outro erro (uma chave `diff.*` inválida no repositório) sobe: engolido, deixaria passar sem conferir.
    */
   private async assertReset(commit: string): Promise<void> {
     if (!onWindows()) return
-    let paths: string[]
-    try {
-      paths = await this.addedPaths([commit], ['--cached', '-R'])
-    } catch (error) {
-      if (error instanceof GitError) return
-      throw error
-    }
+    const paths = await this.addedPaths([commit], ['--cached', '-R']).catch(async (error) => {
+      if (await this.isCommit(commit)) throw error
+      return []
+    })
     await this.assertNotThroughLink(paths)
   }
 
@@ -1669,6 +1676,8 @@ export class GitRepository implements RepoApi {
     assertRef(onto)
     await this.assertReset('HEAD')
     await this.assertReplay(onto, [`${onto}..${branchRef(branch)}`], true)
+    // Recriando merges de uma branch que não é a atual, a árvore antiga pode ter o que ela tem e o HEAD não.
+    await this.assertNoLooseLinks(branchRef(branch), 'tree')
     return this.runOperation(['rebase', onto, branch], () => t('core.rebaseDone', { branch, onto }))
   }
 
@@ -2184,7 +2193,7 @@ export class GitRepository implements RepoApi {
       try {
         await this.assertReplay('FETCH_HEAD', ['FETCH_HEAD..HEAD'], true)
       } catch (error) {
-        const branch = (await this.headRef())?.slice('refs/heads/'.length)
+        const branch = shortBranch((await this.headRef()) ?? '')
         const config = await this.output(['config', '--get-regexp', 'rebase$'], ONE_IS_NO)
         // O `true` do fim só sobra como valor na chave escrita sem valor, que é verdadeira.
         const values = new Map(nonEmptyLines(config).map((line) => `${line} true`.split(' ') as [string, string]))
@@ -2604,7 +2613,7 @@ export class GitRepository implements RepoApi {
       exists = (await this.output([LITERAL, 'ls-tree', '-z', '--name-only', rev, '--', target])) !== ''
     } catch (error) {
       // sha inválido e commit raiz dão o mesmo erro no `ls-tree`; só no segundo caso o sha em si é válido.
-      if (which === 'before' && await this.exitsZero(['rev-parse', '--verify', '--quiet', `${sha}^{commit}`]))
+      if (which === 'before' && await this.isCommit(sha))
         throw failure('core.rootCommitNoParent')
       throw error
     }
