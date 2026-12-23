@@ -34,6 +34,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- On Windows, switching branches or merging no longer writes files outside the repository through an untracked folder junction; the operation is refused and lists the path.
 - A renamed file with a small edit now shows only the changed lines, not the whole file as new, in Changes (staged), Compare and the file history.
 - The diff window now opens the whole file when "Whole file" is turned on in Settings.
 - Clicking "Uncommitted changes" in History updates the file panel.
