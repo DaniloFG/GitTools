@@ -496,6 +496,10 @@ describe('aba escolhida em cada tela', () => {
     expect(frontOf(defaultDock(), 'files', 'g-diff')).toBe('files.blame')
   })
 
+  it('no arranjo padrão a primeira visita a Branches mostra Stashes', () => {
+    expect(frontOf(defaultDock(), 'branches', 'g-more')).toBe('stashes')
+  })
+
   it('ler do disco mantém as abas recentes válidas e descarta o resto', () => {
     const read = (recent: unknown) =>
       parseDock({
