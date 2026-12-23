@@ -33,12 +33,12 @@ describe('editorLabelKey', () => {
 })
 
 describe('openEditorItem', () => {
-  const fixture = () => ({ openFileView: vi.fn<(path: string) => void>(), openInEditor: vi.fn<(path: string) => void>() })
+  const fixture = () => ({ openFileView: vi.fn<(path: string, destino?: 'editor') => void>(), openInEditor: vi.fn<(path: string) => void>() })
 
   it('"gittools" abre a tela Files e não chama o editor externo', () => {
     const actions = fixture()
     openEditorItem('gittools', 'src/a b.ts', actions)()
-    expect(actions.openFileView).toHaveBeenCalledExactlyOnceWith('src/a b.ts')
+    expect(actions.openFileView).toHaveBeenCalledExactlyOnceWith('src/a b.ts', 'editor')
     expect(actions.openInEditor).not.toHaveBeenCalled()
   })
 

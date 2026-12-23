@@ -22,7 +22,6 @@ import {
   SCREEN_IDS,
   SCREEN_VIEWS,
   setSizes,
-  showScreen,
   shownTree,
   STACK_WIDTH,
   toggleIn,
@@ -32,6 +31,7 @@ import {
   zoneAt,
   type DockNode,
   type DockState,
+  type DropTarget,
   type ScreenId,
   type ShownNode,
   type ViewId
@@ -40,9 +40,17 @@ import {
 const viewsOf = (state: DockState) => groupsOf(state.root).flatMap((g) => g.views)
 const allShown = () => true
 
+/** Aba à frente num grupo, numa tela, pela árvore que o Dock desenha (indefinido se o grupo não aparece nela). */
+function frontOf(state: DockState, screen: ScreenId, group: string, available: (view: ViewId) => boolean = allShown): ViewId | undefined {
+  const walk = (node: ShownNode): ViewId | undefined =>
+    node.kind === 'group' ? (node.id === group ? node.active : undefined) : node.children.map((c) => walk(c.node)).find(Boolean)
+  const tree = shownTree(state, (v) => available(v) && inScreen(state, v, screen), screen)
+  return tree ? walk(tree) : undefined
+}
+
 /** Painéis à vista numa tela (com todos disponíveis), pela árvore que o Dock desenha. */
 function shownIn(state: DockState, screen: ScreenId, available: (view: ViewId) => boolean = allShown): ViewId[] {
-  const tree = shownTree(state, (v) => available(v) && inScreen(state, v, screen))
+  const tree = shownTree(state, (v) => available(v) && inScreen(state, v, screen), screen)
   const out: ViewId[] = []
   const walk = (node: ShownNode) => (node.kind === 'group' ? out.push(...node.views) : node.children.forEach((c) => walk(c.node)))
   if (tree) walk(tree)
@@ -295,20 +303,16 @@ describe('mostrar e esconder', () => {
     expect(activateView(d, 'branches')).toBe(d)
   })
 
-  it('trazer uma tela ativa os painéis dela, só os disponíveis', () => {
+  it('cada tela põe à frente os próprios painéis, só os disponíveis', () => {
     const noStaged = (v: ViewId) => v !== 'changes.staged' && v !== 'changes.conflicts' && v !== 'changes.files'
-    const state = showScreen(defaultDock(), 'changes', noStaged)
-    expect(findGroup(state, 'changes.unstaged')?.active).toBe('changes.unstaged')
-    expect(findGroup(state, 'changes.commit')?.active).toBe('changes.commit')
-    expect(findGroup(state, 'changes.diff')?.active).toBe('changes.diff')
-    // Indisponível: não vira a aba escolhida (o Histórico continua à frente de Descrição).
+    const state = defaultDock()
+    expect(frontOf(state, 'changes', 'g-main', noStaged)).toBe('changes.unstaged')
+    expect(frontOf(state, 'changes', 'g-extra', noStaged)).toBe('changes.commit')
+    expect(frontOf(state, 'changes', 'g-diff', noStaged)).toBe('changes.diff')
+    // Indisponível: não aparece, e a escolhida do grupo continua a do Histórico.
+    expect(frontOf(state, 'changes', 'g-side', noStaged)).toBeUndefined()
     expect(findGroup(state, 'changes.staged')?.active).toBe('commit.message')
     expect(shownIn(state, 'changes', noStaged)).not.toContain('changes.staged')
-  })
-
-  it('trazer uma tela mostra os painéis escondidos dela', () => {
-    const state = showScreen(hideView(hideView(defaultDock(), 'history'), 'commit.diff'), 'history')
-    expect(state.hidden).toEqual([])
   })
 
   it('guarda os pesos de uma divisão válida e recusa os inválidos', () => {
@@ -401,14 +405,15 @@ describe('cada menu mostra os seus painéis', () => {
     expect(inScreen(state, 'changes.diff', 'files')).toBe(true)
     expect(inScreen(state, 'changes.diff', 'history')).toBe(false)
     expect(pinnedIn(state, 'files')).toEqual(['changes.diff'])
-    state = showScreen(state, 'history')
+    // Uma ação leva a um painel do Histórico, do mesmo grupo.
+    state = activateView(state, 'commit.diff')
     expect(shownIn(state, 'history')).not.toContain('changes.diff')
-    state = showScreen(state, 'files')
     expect(shownIn(state, 'files')).toContain('changes.diff')
+    expect(frontOf(state, 'files', 'g-diff')).toBe('changes.diff')
   })
 
-  it('trazer uma tela não fixa painéis de outras telas', () => {
-    const state = showScreen(defaultDock(), 'files')
+  it('mostrar os painéis da própria tela não fixa painéis de outras telas', () => {
+    const state = SCREEN_VIEWS.files.reduce((s, v) => revealIn(s, v, 'files'), defaultDock())
     expect(state.pinned).toEqual({})
   })
 
@@ -468,6 +473,279 @@ describe('cada menu mostra os seus painéis', () => {
     const state = moveView(revealIn(defaultDock(), 'changes.diff', 'files'), 'changes.diff', { kind: 'tabs', group: 'g-branches' })
     expect(pinnedIn(state, 'files')).toEqual(['changes.diff'])
     expect(inScreen(state, 'changes.diff', 'files')).toBe(true)
+  })
+})
+
+describe('aba escolhida em cada tela', () => {
+  /** Editor escolhido em Files e, depois, o diff do commit no Histórico: os dois moram no grupo do diff. */
+  const mixed = () => activateView(activateView(defaultDock(), 'files.editor'), 'commit.diff')
+  const diffGroup = (state: DockState) => groupsOf(state.root).find((g) => g.id === 'g-diff')!
+
+  it('um grupo que mistura telas mostra em cada uma a aba escolhida nela', () => {
+    const state = mixed()
+    expect(frontOf(state, 'files', 'g-diff')).toBe('files.editor')
+    expect(frontOf(state, 'history', 'g-diff')).toBe('commit.diff')
+  })
+
+  it('ocultar a aba escolhida cai na escolhida antes dela na tela', () => {
+    const chosen = activateView(activateView(defaultDock(), 'files.editor'), 'files.blame')
+    expect(diffGroup(chosen).recent).toEqual(['files.editor', 'commit.diff'])
+    expect(frontOf(hideView(chosen, 'files.blame'), 'files', 'g-diff')).toBe('files.editor')
+  })
+
+  it('no arranjo padrão a primeira visita a Files mostra o Blame', () => {
+    expect(frontOf(defaultDock(), 'files', 'g-diff')).toBe('files.blame')
+  })
+
+  it('no arranjo padrão a primeira visita a Branches mostra Stashes', () => {
+    expect(frontOf(defaultDock(), 'branches', 'g-more')).toBe('stashes')
+  })
+
+  it('ler do disco mantém as abas recentes válidas e descarta o resto', () => {
+    const read = (recent: unknown) =>
+      parseDock({
+        root: {
+          kind: 'split',
+          id: 's',
+          dir: 'row',
+          sizes: [1, 1],
+          children: [
+            { kind: 'group', id: 'a', views: ['history', 'branches', 'gitlog'], active: 'history', ...(recent === undefined ? {} : { recent }) },
+            { kind: 'group', id: 'b', views: ['commit.diff'] }
+          ]
+        }
+      })
+    const a = (state: DockState) => groupsOf(state.root).find((g) => g.id === 'a')!
+    expect(a(read(['gitlog', 'nada', 'gitlog', 'history', 'commit.diff', 7, 'tags', 'branches'])).recent).toEqual(['gitlog', 'branches'])
+    for (const bad of ['gitlog', 3, {}, null, [], ['history']]) expect(a(read(bad))).not.toHaveProperty('recent')
+    expect(a(read(undefined))).not.toHaveProperty('recent')
+  })
+
+  it('mover um painel para outro grupo o tira das recentes do grupo de origem', () => {
+    const state = mixed()
+    const moved = moveView(state, 'files.editor', { kind: 'tabs', group: 'g-branches' })
+    expect(diffGroup(moved).recent).toEqual(['files.blame'])
+    expect(findGroup(moved, 'files.editor')).not.toHaveProperty('recent')
+    // Sair o painel escolhido não faz dele uma recente do grupo que ficou.
+    expect(diffGroup(moveView(state, 'commit.diff', { kind: 'tabs', group: 'g-branches' })).recent).toEqual(['files.editor', 'files.blame'])
+  })
+
+  it('reordenar dentro do grupo guarda a escolha anterior', () => {
+    const state = mixed()
+    const other = diffGroup(moveView(state, 'files.blame', { kind: 'tabs', group: 'g-diff', index: 0 }))
+    expect([other.active, other.recent]).toEqual(['files.blame', ['commit.diff', 'files.editor']])
+    const same = diffGroup(moveView(state, 'commit.diff', { kind: 'tabs', group: 'g-diff', index: 6 }))
+    expect([same.active, same.recent]).toEqual(['commit.diff', ['files.editor', 'files.blame']])
+  })
+
+  it('a normalização tira das recentes o que não é do grupo, o repetido e a própria escolhida', () => {
+    const views: ViewId[] = ['history', 'branches']
+    expect(normalize({ kind: 'group', id: 'a', views, active: 'history', recent: ['gitlog', 'branches', 'history', 'branches'] })).toMatchObject({ recent: ['branches'] })
+    expect(normalize({ kind: 'group', id: 'a', views, active: 'history', recent: ['gitlog', 'history'] })).not.toHaveProperty('recent')
+  })
+
+  it('a cópia do arranjo não divide a lista de recentes com o original', () => {
+    const state = mixed()
+    diffGroup(cloneDock(state)).recent!.push('compare.diff')
+    expect(diffGroup(state).recent).toEqual(['files.editor', 'files.blame'])
+  })
+
+  it('sem escolhida mas com recentes, ativar a primeira aba grava a escolha', () => {
+    // Tirar a escolhida deixa o grupo sem ela: quem aparece em cada tela passa a depender das recentes.
+    const state = moveView(defaultDock(), 'commit.diff', { kind: 'tabs', group: 'g-branches' })
+    expect(diffGroup(state).active).toBeUndefined()
+    const next = activateView(state, 'changes.diff')
+    expect(diffGroup(next).active).toBe('changes.diff')
+    expect(frontOf(next, 'files', 'g-diff')).toBe('files.blame')
+  })
+
+  it('o que o Histórico escolhe não passa à frente do que foi escolhido em Files, com o diff do commit fixado lá', () => {
+    let state = revealIn(defaultDock(), 'commit.diff', 'files')
+    state = activateView(state, 'files.editor', 'files')
+    state = revealIn(state, 'commit.diff', 'history')
+    expect(frontOf(state, 'files', 'g-diff')).toBe('files.editor')
+    expect(frontOf(state, 'history', 'g-diff')).toBe('commit.diff')
+  })
+
+  it('o fixado escolhido numa tela continua lá depois de outra aba ser escolhida na tela dona', () => {
+    let state = revealIn(revealIn(defaultDock(), 'stashes', 'files'), 'tags', 'files')
+    state = activateView(state, 'stashes', 'branches')
+    expect(frontOf(state, 'files', 'g-more')).toBe('tags')
+    expect(frontOf(state, 'branches', 'g-more')).toBe('stashes')
+  })
+
+  it('desfixar o painel escolhido volta à aba usada antes naquela tela', () => {
+    let state = activateView(defaultDock(), 'files.editor', 'files')
+    state = revealIn(revealIn(state, 'commit.diff', 'files'), 'commit.diff', 'history')
+    expect(frontOf(state, 'files', 'g-diff')).toBe('commit.diff')
+    expect(frontOf(hideIn(state, 'commit.diff', 'files'), 'files', 'g-diff')).toBe('files.editor')
+  })
+
+  it('arranjo gravado sem a escolha por tela é lido igual, e o Histórico não tira a aba que Files mostrava', () => {
+    const saved = defaultDock()
+    Object.assign(diffGroup(saved), { active: 'files.editor', recent: ['commit.diff', 'files.blame'] })
+    saved.pinned = { files: ['commit.diff'] }
+    const read = parseDock(JSON.parse(JSON.stringify(saved)))
+    expect(read).toEqual(saved)
+    expect(diffGroup(read)).not.toHaveProperty('chosen')
+    expect(frontOf(read, 'files', 'g-diff')).toBe('files.editor')
+
+    // Sem clique nenhum em Files, e também depois de clicar na aba que já estava à frente.
+    for (const before of [read, activateView(read, 'files.editor', 'files')]) {
+      expect(frontOf(revealIn(before, 'commit.diff', 'history'), 'files', 'g-diff')).toBe('files.editor')
+    }
+  })
+
+  it('fixar um painel numa tela não troca a aba que a tela dona dele mostrava', () => {
+    const state = revealIn(defaultDock(), 'tags', 'files')
+    expect(frontOf(state, 'branches', 'g-more')).toBe('stashes')
+    expect(frontOf(state, 'files', 'g-more')).toBe('tags')
+  })
+
+  it('com a aba escolhida oculta, a tela fica na que estava à frente, e não na que outra tela escolher', () => {
+    const state = defaultDock()
+    Object.assign(diffGroup(state), { active: 'files.editor', recent: ['files.blame', 'commit.diff'], chosen: { files: 'files.editor' } })
+    state.pinned = { files: ['commit.diff'] }
+    state.hidden = ['files.editor']
+    expect(frontOf(state, 'files', 'g-diff')).toBe('files.blame')
+    expect(frontOf(revealIn(state, 'commit.diff', 'history'), 'files', 'g-diff')).toBe('files.blame')
+  })
+
+  it('mover em outra tela um painel fixado não o põe à frente de quem o fixou', () => {
+    const state = revealIn(defaultDock(), 'gitlog', 'files')
+    const moved = moveView(state, 'gitlog', { kind: 'tabs', group: 'g-diff' }, 'gitlog')
+    expect(frontOf(moved, 'files', 'g-diff')).toBe('files.blame')
+    expect(frontOf(moved, 'gitlog', 'g-diff')).toBe('gitlog')
+  })
+
+  it('escolher de novo o que a tela já tinha escolhido não muda o arranjo', () => {
+    let state = revealIn(defaultDock(), 'commit.diff', 'files')
+    state = revealIn(activateView(state, 'files.editor', 'files'), 'commit.diff', 'history')
+    // Outra tela pôs outra aba como `active`, mas em Files a escolha continua a mesma.
+    expect(activateView(state, 'files.editor', 'files')).toBe(state)
+    // Escondido, o painel precisa voltar mesmo sendo o escolhido da tela.
+    const hidden = hideView(state, 'files.editor')
+    expect(activateView(hidden, 'files.editor', 'files').hidden).toEqual([])
+    // Sem fixados, a aba já à frente continua não gravando nada.
+    const d = defaultDock()
+    expect(activateView(d, 'history', 'history')).toBe(d)
+    expect(activateView(d, 'branches', 'branches')).toBe(d)
+  })
+
+  it('ler do disco mantém a escolha por tela válida e descarta o resto', () => {
+    const read = (chosen: unknown) =>
+      parseDock({
+        root: {
+          kind: 'split',
+          id: 's',
+          dir: 'row',
+          sizes: [1, 1],
+          children: [
+            { kind: 'group', id: 'a', views: ['history', 'branches', 'gitlog'], chosen },
+            { kind: 'group', id: 'b', views: ['commit.diff'] }
+          ]
+        }
+      })
+    const a = (state: DockState) => groupsOf(state.root).find((g) => g.id === 'a')!
+    expect(a(read({ history: 'history', files: 'gitlog' })).chosen).toEqual({ history: 'history', files: 'gitlog' })
+    expect(a(read({ history: 'history', nope: 'history', files: 'commit.diff', changes: 'nada', compare: 7 })).chosen).toEqual({ history: 'history' })
+    for (const bad of ['history', 3, {}, null, [], ['history'], { nope: 'history' }, { files: 'commit.diff' }]) expect(a(read(bad))).not.toHaveProperty('chosen')
+    const state = mixed()
+    expect(parseDock(JSON.parse(JSON.stringify(state)))).toEqual(state)
+    expect(diffGroup(state).chosen).toEqual({ files: 'files.editor', history: 'commit.diff' })
+  })
+
+  it('mover um painel o tira da escolha do grupo de origem e o registra no de destino, na tela dada', () => {
+    const state = mixed()
+    const moved = moveView(state, 'files.editor', { kind: 'tabs', group: 'g-branches' })
+    expect(diffGroup(moved).chosen).toEqual({ history: 'commit.diff' })
+    expect(findGroup(moved, 'files.editor')?.chosen).toEqual({ files: 'files.editor' })
+    const split = moveView(state, 'commit.diff', { kind: 'split', group: 'g-diff', side: 'left' })
+    expect(diffGroup(split).chosen).toEqual({ files: 'files.editor' })
+
+    const inCompare = moveView(revealIn(defaultDock(), 'gitlog', 'compare'), 'gitlog', { kind: 'tabs', group: 'g-diff' }, 'compare')
+    expect(diffGroup(inCompare).chosen).toEqual({ compare: 'gitlog' })
+    expect(frontOf(inCompare, 'compare', 'g-diff')).toBe('gitlog')
+  })
+
+  it('a cópia do arranjo não divide a escolha por tela com o original', () => {
+    const state = mixed()
+    diffGroup(cloneDock(state)).chosen!.files = 'files.blame'
+    expect(diffGroup(state).chosen!.files).toBe('files.editor')
+  })
+
+  it('sem painéis fixados, a aba à frente em cada tela é a mesma das abas recentes', () => {
+    const sides = ['left', 'right', 'top', 'bottom'] as const
+    let state = defaultDock()
+    /** Vezes em que a escolha da tela não era a `active`: prova que a sequência exercita a regra nova. */
+    let relevant = 0
+    for (let i = 0; i < 600; i++) {
+      const view = VIEW_IDS[(i * 7 + (i >> 3)) % VIEW_IDS.length]
+      const groups = groupsOf(state.root)
+      // Poucos destinos, para os grupos juntarem painéis de várias telas.
+      const target = groups[(i * 5) % Math.min(3, groups.length)].id
+      if (i % 12 === 5) state = moveView(state, view, { kind: 'split', group: target, side: sides[(i >> 2) % 4] })
+      else if (i % 12 === 11) state = moveView(state, view, { kind: 'edge', side: sides[(i >> 2) % 4] })
+      else if (i % 6 === 3) state = moveView(state, view, { kind: 'tabs', group: target, index: i % 3 })
+      else if (i % 6 === 1) state = hideView(state, view)
+      else state = activateView(state, view)
+      for (const screen of SCREEN_IDS) {
+        const shown = (v: ViewId) => inScreen(state, v, screen)
+        for (const g of groupsOf(state.root)) {
+          const front = effectiveActive(g, shown, screen)
+          expect(front, `passo ${i}, ${screen}, ${g.id}`).toBe(effectiveActive(g, shown))
+          if (g.chosen?.[screen] && g.chosen[screen] === front && front !== g.active) relevant++
+        }
+      }
+    }
+    expect(state.pinned).toEqual({})
+    expect(relevant).toBeGreaterThan(0)
+  })
+})
+
+describe('painel oculto na tela dele e fixado em outra', () => {
+  /** O diff do commit fixado em Files e, depois, fechado no Histórico (a tela dele). */
+  const closedAtHome = () => hideIn(revealIn(defaultDock(), 'commit.diff', 'files'), 'commit.diff', 'history')
+
+  it('escolher o painel onde foi fixado não o reexibe na tela dele', () => {
+    const state = activateView(closedAtHome(), 'files.editor', 'files')
+    for (const next of [activateView(state, 'commit.diff', 'files'), revealIn(state, 'commit.diff', 'files')]) {
+      expect(next.hidden).toEqual(['commit.diff'])
+      expect(inScreen(next, 'commit.diff', 'history')).toBe(false)
+      expect(frontOf(next, 'files', 'g-diff')).toBe('commit.diff')
+    }
+  })
+
+  it('clicar no fixado que já está à frente não muda o arranjo, mesmo oculto na tela dele', () => {
+    // Antes e depois de a escolha de Files ficar gravada.
+    const pinned = closedAtHome()
+    const chosen = activateView(activateView(pinned, 'files.editor', 'files'), 'commit.diff', 'files')
+    for (const state of [pinned, chosen]) {
+      expect(frontOf(state, 'files', 'g-diff')).toBe('commit.diff')
+      expect(activateView(state, 'commit.diff', 'files')).toBe(state)
+      expect(revealIn(state, 'commit.diff', 'files')).toBe(state)
+    }
+  })
+
+  it('mostrar o painel na tela dele o reexibe', () => {
+    const state = revealIn(closedAtHome(), 'commit.diff', 'history')
+    expect(state.hidden).toEqual([])
+    expect(frontOf(state, 'history', 'g-diff')).toBe('commit.diff')
+  })
+
+  it('mover o painel onde foi fixado o mantém oculto na tela dele; movê-lo nela o reexibe', () => {
+    const targets: DropTarget[] = [
+      { kind: 'tabs', group: 'g-branches' },
+      { kind: 'split', group: 'g-main', side: 'bottom' },
+      { kind: 'edge', side: 'right' }
+    ]
+    for (const target of targets) {
+      const fromFiles = moveView(closedAtHome(), 'commit.diff', target, 'files')
+      expect(fromFiles.hidden, target.kind).toEqual(['commit.diff'])
+      expect(frontOf(fromFiles, 'files', findGroup(fromFiles, 'commit.diff')!.id), target.kind).toBe('commit.diff')
+      expect(moveView(closedAtHome(), 'commit.diff', target, 'history').hidden, target.kind).toEqual([])
+      expect(moveView(closedAtHome(), 'commit.diff', target).hidden, target.kind).toEqual([])
+    }
   })
 })
 

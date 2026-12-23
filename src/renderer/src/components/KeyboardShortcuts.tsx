@@ -4,7 +4,7 @@ import { useAppActions, useAppSettings, useRepoData } from '../context'
 import { DIFF_NAV_ACTIONS, emitDiffNav } from '../diffNav'
 import { comboFromEvent, keepsNativeEdit, resolveBindings, worksInInputs } from '../shortcuts'
 import { HISTORY_SEARCH_ID } from './CommitList'
-import { toggleScreenShown } from '../dockStore'
+import { revealView, toggleScreenShown } from '../dockStore'
 
 /** Escuta o teclado e executa as ações conforme os atalhos configurados. */
 export function KeyboardShortcuts({ disabled, onOpenRepository }: { disabled: boolean; onOpenRepository(): void }) {
@@ -57,7 +57,9 @@ export function KeyboardShortcuts({ disabled, onOpenRepository }: { disabled: bo
         'layout.sidebar': () => toggleScreenShown('branches'),
         'history.search': () => {
           setView('history')
-          // Espera o painel do histórico aparecer (se outra aba estava à frente) para focar a pesquisa.
+          // A pesquisa mora no painel History, que pode estar oculto ou atrás de outra aba: trocar de tela não o traz.
+          revealView('history')
+          // Espera o painel aparecer para focar a pesquisa.
           const focusSearch = (tries: number) => {
             const input = document.getElementById(HISTORY_SEARCH_ID) as HTMLInputElement | null
             if (input) {
