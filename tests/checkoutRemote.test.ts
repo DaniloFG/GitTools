@@ -947,7 +947,7 @@ describe('junção no caminho de um arquivo novo (troca e merge comum)', () => {
 
   it('atualização recusada depois de sair de uma branch com junção em pasta rastreada: volta', async (ctx) => {
     const t = await withRemote()
-    // Só a `main` tem a pasta: voltar para ela grava o um.txt outra vez, e a junção não pode barrar a volta.
+    // Só a `main` tem a pasta: voltar para ela grava o um.txt outra vez, e a junção de antes não pode barrar a volta.
     await t.commit('pasta', { 'd/um.txt': '1\n' })
     const outside = swapForLink(ctx, t)
     await t.publish({ 'a.txt': 'do remoto\n' })
@@ -955,12 +955,17 @@ describe('junção no caminho de um arquivo novo (troca e merge comum)', () => {
 
     const message = await messageOf(t.repo.checkoutAndUpdate('origin/x', 'ff'))
 
-    expect(workingFiles(outside)).toEqual({ 'um.txt': '1\n' })
     if (process.platform === 'win32') {
+      // Ao sair da `main`, o git de lá apaga o um.txt rastreado através da junção e a desfaz; a volta recria a pasta de
+      // verdade. O conteúdo rastreado fica no repositório, e nada novo aparece do lado de fora.
+      expect(lstatSync(join(t.dir, 'd')).isSymbolicLink()).toBe(false)
+      expect(readFileSync(join(t.dir, 'd', 'um.txt'), 'utf8')).toBe('1\n')
+      expect(workingFiles(outside)).toEqual({})
       expect(message).toContain('a.txt')
       expect(await t.current()).toBe('main')
       expect((await t.git('status', '--porcelain')).trimEnd()).toBe(' M a.txt')
     } else {
+      expect(workingFiles(outside)).toEqual({ 'um.txt': '1\n' })
       // Aqui o link é um arquivo no lugar da pasta, e o próprio git recusa: o recente já na ida, o antigo só na volta (e a
       // mensagem avisa que ficou na x).
       const stayed = message.includes('Não foi possível voltar: você ficou na branch x.')

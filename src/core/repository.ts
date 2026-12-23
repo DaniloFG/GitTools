@@ -1254,7 +1254,8 @@ export class GitRepository implements RepoApi {
   /**
    * O que `target` mexeu, dentro de `paths`, desde a base comum com o HEAD; null quando há mais de uma base. O `diff`
    * compara com uma só e pode dar por intocado um arquivo que o merge cria: aí quem chama trata tudo como mexido. Quem
-   * avisa é o próprio git; o anterior ao 2.28 não avisa (limite conhecido).
+   * avisa é o próprio git; o anterior ao 2.28 não avisa (limite conhecido). O preço é recusar, com várias bases, também
+   * o que a local deixou de rastrear e o outro lado não tocou: erra para o lado que não perde arquivo.
    */
   private async changedSinceBase(target: string, paths: readonly string[]): Promise<string[] | null> {
     const prefix = ['--literal-pathspecs', 'diff', '-z', '--name-only', '--no-renames', `HEAD...${target}`, '--']
