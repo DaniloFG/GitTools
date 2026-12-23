@@ -14,7 +14,7 @@ export interface AheadScreen<C> {
  *
  * Não há `lazy` nem Suspense: o React pode segurar a troca por até 300 ms (limite entre reservas) mesmo com o arquivo
  * já baixado, e a reserva de um Suspense ocupa o lugar da tela. Sem Suspense, uma falha ao carregar não passa pelo
- * React como erro de desenho: ela fica como rejeição não tratada, que `useUnhandledErrors` mostra aos poucos e agrupa,
+ * React como erro de desenho: ela fica como rejeição não tratada, que `useUnhandledErrors` mostra como aviso,
  * e a interface continua de pé. Cada montagem tenta de novo, porque a tentativa falha é zerada.
  */
 export function screenAhead<C extends ComponentType<any>>(load: () => Promise<C>): AheadScreen<C> {
