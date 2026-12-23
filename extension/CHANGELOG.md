@@ -19,6 +19,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Compare: "Apply whole file" in the menu.
 - The History graph column can be resized by dragging its header border; double-click it to return to automatic width.
 - Commit box: when amending the last commit, "Set author date" and "Set author" rewrite the commit with the date or author you choose.
+- Checking out a remote branch whose local branch is behind or has diverged asks whether to update it (pull) or only switch. Uncommitted files that would be overwritten are listed, and nothing changes.
 
 ### Changed
 
@@ -30,6 +31,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - The buttons above the diff moved into the "Options" submenu of the diff's ⋯ menu.
 - File menus in History, Changes, Files and Compare share the same items, and "Open in editor" is named after the editor in use. The "Open in editor" button left the toolbar.
 - The conflict editor opens only regular files up to 2 MB.
+- In History, a local branch and its remote branch on the same commit now share one label.
 
 ### Fixed
 
@@ -52,6 +54,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - The column resize handle in History can be clicked.
 - Controls reached by keyboard have accessible names and a visible focus ring.
 - On Windows, a git command that finishes no longer fails with a "file is busy" error (EBUSY).
+- Clicking History, Changes or another screen button no longer reopens panels you closed or switches the tab you had selected.
 
 ## [0.13.0] - 2026-11-11
 

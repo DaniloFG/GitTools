@@ -1,11 +1,10 @@
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
-import { inScreen, pinnedIn, setSizes } from '../src/renderer/src/dock'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { findGroup, hideView, inScreen, pinnedIn, setSizes, type ViewId } from '../src/renderer/src/dock'
 import {
   forgetScreen,
   openScreen,
   readDock,
   readScreen,
-  revealScreen,
   revealView,
   setScreenRoot,
   subscribeScreen,
@@ -166,9 +165,37 @@ describe('troca de menu e painéis fixados (estado guardado)', () => {
   it('trazer uma tela não muda o que está fixado em outras', () => {
     openScreen('files')
     revealView('changes.diff')
+    updateDock((s) => hideView(s, 'compare.files'))
     openScreen('compare')
-    revealScreen('compare')
+    openScreen('compare', 'compare.setup', 'compare.files')
     expect(pinnedIn(readDock(), 'files')).toEqual(['changes.diff'])
+    expect(readDock().hidden).toEqual([])
     expect(readScreen()).toBe('compare')
+  })
+
+  const hide = (...views: ViewId[]) => updateDock((s) => views.reduce(hideView, s))
+
+  it('trocar de tela, ou clicar de novo na aberta, não mostra os painéis ocultos nem grava o arranjo', () => {
+    hide('commit.diff', 'changes.diff')
+    const saved = storage.data.get('gittools.layout.dock')
+    expect(saved).toBeDefined()
+    for (const screen of ['history', 'history', 'changes', 'history'] as const) openScreen(screen)
+    expect(readDock().hidden).toEqual(['commit.diff', 'changes.diff'])
+    expect(storage.data.get('gittools.layout.dock')).toBe(saved)
+  })
+
+  it('abrir uma tela apontando um painel revela só ele', () => {
+    hide('commit.diff', 'changes.diff', 'commit.files')
+    openScreen('history', 'commit.diff')
+    expect(readDock().hidden).toEqual(['changes.diff', 'commit.files'])
+    expect(findGroup(readDock(), 'commit.diff')?.active).toBe('commit.diff')
+  })
+
+  it('vários alvos são gravados de uma vez só', () => {
+    hide('files.history', 'files.blame')
+    const write = vi.spyOn(storage, 'setItem')
+    openScreen('files', 'files.history', 'files.blame')
+    expect(write).toHaveBeenCalledTimes(1)
+    expect(readDock().hidden).toEqual([])
   })
 })

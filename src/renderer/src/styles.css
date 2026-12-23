@@ -811,6 +811,33 @@ body.resizing * {
   color: var(--danger);
   border-color: var(--danger);
 }
+/* Local e remotas do mesmo commit num rótulo só: cada segmento perde os cantos das divisas internas. Lógico (RTL). */
+.ref-group {
+  display: inline-flex;
+  align-items: stretch;
+  flex-shrink: 0;
+}
+.ref-group > .ref {
+  display: inline-flex;
+  align-items: center;
+  border-radius: 0;
+}
+.ref-group > .ref:first-child {
+  border-start-start-radius: 10px;
+  border-end-start-radius: 10px;
+}
+.ref-group > .ref:last-child {
+  border-start-end-radius: 10px;
+  border-end-end-radius: 10px;
+}
+.ref-group > .ref + .ref {
+  border-inline-start-width: 0;
+}
+/* A sombra da branch atual não pode ficar por baixo do segmento vizinho. */
+.ref-group .ref-current {
+  position: relative;
+  z-index: 1;
+}
 
 /* Pesquisa do histórico (branch, mensagem, autor ou hash). */
 .search-box {

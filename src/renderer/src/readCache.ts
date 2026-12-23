@@ -33,6 +33,7 @@ const READS: ReadonlySet<string> = new Set([
   'diff',
   'operationState',
   'branchCommits',
+  'aheadBehind',
   'filesChangedBy',
   'remotes',
   'compare',
