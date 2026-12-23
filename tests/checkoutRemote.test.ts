@@ -870,14 +870,15 @@ describe('junção no caminho de um arquivo novo (troca e merge comum)', () => {
     const message = await messageOf(t.repo.checkoutAndUpdate('origin/x', 'ff'))
 
     expect(workingFiles(outside)).toEqual({ 'um.txt': '1\n' })
-    expect(message).toContain('a.txt')
     if (process.platform === 'win32') {
+      expect(message).toContain('a.txt')
       expect(await t.current()).toBe('main')
       expect((await t.git('status', '--porcelain')).trimEnd()).toBe(' M a.txt')
     } else {
-      // Aqui o link é um arquivo não rastreado no lugar da pasta: o próprio git recusa a volta, e a mensagem avisa.
-      expect(message).toContain('Não foi possível voltar: você ficou na branch x.')
-      expect(await t.current()).toBe('x')
+      // Aqui o link é um arquivo no lugar da pasta, e o próprio git recusa: o recente já na ida, o antigo só na volta (e a
+      // mensagem avisa que ficou na x).
+      const stayed = message.includes('Não foi possível voltar: você ficou na branch x.')
+      expect(await t.current()).toBe(stayed ? 'x' : 'main')
       expect(lstatSync(join(t.dir, 'd')).isSymbolicLink()).toBe(true)
     }
   })
