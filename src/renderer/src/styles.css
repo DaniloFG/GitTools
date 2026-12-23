@@ -841,7 +841,7 @@ body.resizing * {
 }
 .commit-main > .ref-group > .ref {
   display: block;
-  flex-shrink: 99;
+  flex-shrink: 9999;
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
