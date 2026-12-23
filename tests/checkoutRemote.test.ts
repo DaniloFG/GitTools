@@ -97,6 +97,23 @@ async function messageOf(run: Promise<unknown>): Promise<string> {
 
 const MODES = ['ff', 'merge'] as const
 
+/**
+ * `d/um.txt` rastreado e a pasta `d` trocada por uma junção para `outside`, que já tem o mesmo um.txt; em seguida
+ * o remoto acrescenta `d/dois.txt`. Devolve o repositório pronto para atualizar e a pasta de destino da junção.
+ */
+async function folderSwappedForLink(ctx: TestContext, mode: (typeof MODES)[number]) {
+  const t = await withRemote()
+  await t.publish({ 'd/um.txt': '1\n' })
+  await t.repo.checkoutAndUpdate('origin/x', 'ff')
+  if (mode === 'merge') await t.commitLocal({ 'local.txt': 'l\n' })
+  const outside = tempDir()
+  writeFileSync(join(outside, 'um.txt'), '1\n')
+  rmSync(join(t.dir, 'd'), { recursive: true })
+  linkOrSkip(ctx, outside, join(t.dir, 'd'), 'junction')
+  await t.publish({ 'd/dois.txt': '2\n' })
+  return { t, outside }
+}
+
 describe('aheadBehind', () => {
   it('conta os commits de cada lado, mesmo com uma tag de mesmo nome', async () => {
     const t = await withRemote()
@@ -286,16 +303,7 @@ describe('checkoutAndUpdate', () => {
     })
 
     it(`link no lugar de uma pasta rastreada não recebe o arquivo novo do remoto (${mode})`, async (ctx) => {
-      const t = await withRemote()
-      await t.publish({ 'd/um.txt': '1\n' })
-      await t.repo.checkoutAndUpdate('origin/x', 'ff')
-      if (mode === 'merge') await t.commitLocal({ 'local.txt': 'l\n' })
-      // A pasta rastreada vira link para outro lugar, que já tem o mesmo um.txt; o remoto acrescenta dois.txt.
-      const outside = tempDir()
-      writeFileSync(join(outside, 'um.txt'), '1\n')
-      rmSync(join(t.dir, 'd'), { recursive: true })
-      linkOrSkip(ctx, outside, join(t.dir, 'd'), 'junction')
-      await t.publish({ 'd/dois.txt': '2\n' })
+      const { t, outside } = await folderSwappedForLink(ctx, mode)
 
       if (process.platform === 'win32') {
         // No Windows o git atravessa a junção como pasta comum, e a pasta rastreada já tem o mesmo conteúdo: a conferência
@@ -307,6 +315,34 @@ describe('checkoutAndUpdate', () => {
         expect(lstatSync(join(t.dir, 'd')).isSymbolicLink()).toBe(true)
         expect(readdirSync(outside)).toEqual(['um.txt'])
       }
+    })
+
+    it(`ignorado dentro da junção de uma pasta rastreada não trava a atualização (${mode})`, async (ctx) => {
+      const { t, outside } = await folderSwappedForLink(ctx, mode)
+      t.exclude('*.log')
+      writeFileSync(join(outside, 'build.log'), 'meu\n')
+
+      if (process.platform === 'win32') {
+        // Pasta comum para o git do Windows: o ignorado de dentro não é arquivo que o remoto sobrescreveria.
+        expect((await t.repo.checkoutAndUpdate('origin/x', mode)).ok).toBe(true)
+        expect(readFileSync(join(outside, 'dois.txt'), 'utf8')).toBe('2\n')
+        expect(readFileSync(join(outside, 'build.log'), 'utf8')).toBe('meu\n')
+      } else {
+        await expect(t.repo.checkoutAndUpdate('origin/x', mode)).rejects.toThrow()
+        expect(lstatSync(join(t.dir, 'd')).isSymbolicLink()).toBe(true)
+        expect(readFileSync(join(outside, 'build.log'), 'utf8')).toBe('meu\n')
+        expect(readdirSync(outside).sort()).toEqual(['build.log', 'um.txt'])
+      }
+    })
+
+    it(`ignorado dentro da junção que coincide com o arquivo do remoto não se perde (${mode})`, async (ctx) => {
+      const { t, outside } = await folderSwappedForLink(ctx, mode)
+      t.exclude('dois.txt')
+      writeFileSync(join(outside, 'dois.txt'), 'meu\n')
+
+      await expect(t.repo.checkoutAndUpdate('origin/x', mode)).rejects.toThrow()
+
+      expect(readFileSync(join(outside, 'dois.txt'), 'utf8')).toBe('meu\n')
     })
   }
 
