@@ -87,6 +87,12 @@ const analyticsHash = (parts: string[]): string => createHash('sha1').update(['v
 /** Cede a vez ao event loop: o processo principal atende janelas e IPC entre um lote de registros e outro. */
 const yieldToLoop = () => new Promise<void>((resolve) => setImmediate(resolve))
 const RS = '\x1e'
+/**
+ * Vai em todo `log`/`show` cujo formato tem `%D`: com `log.decorate=full` na configuração do usuário, o `%D` sairia
+ * como `refs/heads/main`. Com a opção ele sai curto, e sem ligar os filtros de decoração (`log.excludeDecoration`),
+ * como faria `--decorate=short`.
+ */
+const NO_DECORATE = '--no-decorate'
 const ANALYTICS_FORMAT = '%x1e%H%x1f%P%x1f%aN%x1f%aE%x1f%cN%x1f%cE%x1f%at%x1f%ct%x1f%s%x1f%D%x1f%b%x1d'
 const COMMIT_FORMAT = ['%H', '%P', '%an', '%ae', '%at', '%s', '%D'].join('%x1f') + '%x1e'
 
@@ -735,7 +741,7 @@ export class GitRepository implements RepoApi {
 
   /** Argumentos do `git log` de `log()`: HEAD só entra quando existe (`hasHead`). */
   private logArgs(options: LogOptions, refs: string[], hasHead: boolean): string[] {
-    const args = ['log', `--format=${COMMIT_FORMAT}`, '--topo-order', `-n${options.limit ?? 500}`]
+    const args = ['log', NO_DECORATE, `--format=${COMMIT_FORMAT}`, '--topo-order', `-n${options.limit ?? 500}`]
     // Página seguinte do histórico. Valida antes de ir ao git: um número inválido não pode virar um argumento.
     const skip = Math.floor(options.skip ?? 0)
     if (!(skip >= 0)) throw new Error(`Deslocamento do histórico inválido: ${options.skip}`)
@@ -763,6 +769,7 @@ export class GitRepository implements RepoApi {
     assertRef(sha, 'commit')
     const { stdout } = await this.git([
       'show',
+      NO_DECORATE,
       `--format=${COMMIT_DETAILS_FORMAT}`,
       '-z',
       '--raw',
@@ -1384,6 +1391,7 @@ export class GitRepository implements RepoApi {
       '--right-only',
       '--no-merges',
       '--topo-order',
+      NO_DECORATE,
       `--format=%m%x1f${COMMIT_FORMAT}`,
       `${target}...${source}`,
       '--'
@@ -2123,7 +2131,7 @@ export class GitRepository implements RepoApi {
     const hasHead = known
       ? known.hasHead
       : (await this.git(['rev-parse', '--verify', '--quiet', 'HEAD'], { okExitCodes: [0, 1] })).exitCode === 0
-    const args = ['log', '--no-renames', '--numstat', `--format=${ANALYTICS_FORMAT}`, '--date-order', `-n${limit + 1}`]
+    const args = ['log', NO_DECORATE, '--no-renames', '--numstat', `--format=${ANALYTICS_FORMAT}`, '--date-order', `-n${limit + 1}`]
     if (scope === 'all') {
       args.push('--branches', '--remotes', '--tags')
       if (hasHead) args.push('HEAD')
@@ -2206,6 +2214,7 @@ export class GitRepository implements RepoApi {
     const { stdout } = await this.git([
       'log',
       '--follow',
+      NO_DECORATE,
       `-n${limit}`,
       `--format=%x1e${COMMIT_FORMAT.replace('%x1e', '')}`,
       '--name-only',
