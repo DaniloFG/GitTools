@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
-import { runGit } from '../src/core/exec'
+import { onGitCommand, runGit } from '../src/core/exec'
 import { revsOf } from '../src/renderer/src/branchRev'
 import { planCheckout } from '../src/renderer/src/checkoutPlan'
 import { scopeLogOptions } from '../src/renderer/src/historyScope'
@@ -94,7 +94,17 @@ describe('leitura com branch e tag de mesmo nome', () => {
     const read = async () => ({ branches: await t.repo.branches(), refs: await t.repo.refs(), tags: await t.repo.tags() })
     const before = await read()
     await t.git('config', 'core.warnAmbiguousRefs', 'false')
-    expect(await read()).toEqual(before)
+    const started: string[] = []
+    const stop = onGitCommand((entry) => {
+      if (entry.exitCode === undefined) started.push(entry.args[0])
+    })
+    try {
+      expect(await read()).toEqual(before)
+    } finally {
+      stop()
+    }
+    // O Git Log classifica leitura e escrita pelo primeiro argumento: as opções globais ficam fora dele.
+    expect(started).toEqual(['for-each-ref', 'for-each-ref', 'for-each-ref'])
   })
 
   it('o upstream é o nome da branch acompanhada, também quando ela é local ou sumiu', async () => {

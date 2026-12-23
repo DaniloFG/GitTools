@@ -379,12 +379,6 @@ function checkRemote(name: string, url: string): { name: string; url: string } {
   return { name: cleanName, url: cleanUrl }
 }
 
-/**
- * Vai em todo `for-each-ref` que lê `%(refname:short)`: com `core.warnAmbiguousRefs=false` na configuração do usuário,
- * a tag homônima de uma branch sairia como `x`, e a tela atingiria a branch no lugar da tag.
- */
-const STRICT_SHORT_NAMES = ['-c', 'core.warnAmbiguousRefs=true']
-
 /** Campos lidos de cada branch (`git for-each-ref`), separados por %1f. */
 const BRANCH_FORMAT = [
   '%(refname)',
@@ -715,13 +709,12 @@ export class GitRepository implements RepoApi {
   }
 
   async branches(): Promise<BranchInfo[]> {
-    const { stdout } = await this.git([...STRICT_SHORT_NAMES, 'for-each-ref', `--format=${BRANCH_FORMAT}`, 'refs/heads', 'refs/remotes'])
+    const { stdout } = await this.git(['for-each-ref', `--format=${BRANCH_FORMAT}`, 'refs/heads', 'refs/remotes'])
     return this.parseBranchLines(stdout)
   }
 
   async tags(): Promise<TagInfo[]> {
     const { stdout } = await this.git([
-      ...STRICT_SHORT_NAMES,
       'for-each-ref',
       '--sort=-creatordate',
       '--format=%(refname:short)%1f%(objectname)%1f%(*objectname)',
@@ -739,7 +732,7 @@ export class GitRepository implements RepoApi {
   /** Branches e tags num único comando git (a interface precisa das duas a cada atualização). */
   async refs(): Promise<RepoRefs> {
     const format = `${BRANCH_FORMAT}%1f%(*objectname)%1f%(creatordate:unix)`
-    const { stdout } = await this.git([...STRICT_SHORT_NAMES, 'for-each-ref', `--format=${format}`, 'refs/heads', 'refs/remotes', 'refs/tags'])
+    const { stdout } = await this.git(['for-each-ref', `--format=${format}`, 'refs/heads', 'refs/remotes', 'refs/tags'])
     const branchLines: string[] = []
     const tags: { name: string; sha: string; date: number }[] = []
     for (const line of stdout.split('\n')) {
