@@ -5,7 +5,7 @@ import { afterEach, describe, expect, it } from 'vitest'
 import { Backend, type BackendHost } from '../src/backend/backend'
 import { onGitCommand, runGit } from '../src/core/exec'
 import { GitRepository } from '../src/core/repository'
-import { createRepo } from './helpers'
+import { createRepo, linkOrSkip } from './helpers'
 
 // Estes testes contam processos git: cada comando iniciado vira um aviso sem código de saída.
 
@@ -281,6 +281,12 @@ async function diverge(t: Awaited<ReturnType<typeof withRemoteBranches>>) {
 /** Subcomando de cada processo, sem as opções globais (`-c chave=valor`, `--literal-pathspecs`). */
 const commands = (processes: string[][]) => processes.map((args) => args.find((a, i) => !a.startsWith('-') && args[i - 1] !== '-c'))
 
+/**
+ * Processo a mais do avanço rápido quando a conferência de disco roda. Só no Windows, onde o git atravessa junção
+ * como se fosse pasta; fora dele o avanço rápido não ganha processo.
+ */
+const FF_CHECK = process.platform === 'win32' ? ['diff'] : []
+
 describe('GitRepository: processos git do checkout de branch remota', () => {
   it('checkout de local: 2; de remota sem local: 4', async () => {
     const t = await withRemoteBranches()
@@ -296,8 +302,8 @@ describe('GitRepository: processos git do checkout de branch remota', () => {
   })
 
   it.each([
-    { on: 'main', mode: 'ff' as const, expected: ['symbolic-ref', 'fetch', 'checkout', 'merge'] },
-    { on: 'x', mode: 'ff' as const, expected: ['symbolic-ref', 'fetch', 'merge'] },
+    { on: 'main', mode: 'ff' as const, expected: ['symbolic-ref', 'fetch', 'checkout', ...FF_CHECK, 'merge'] },
+    { on: 'x', mode: 'ff' as const, expected: ['symbolic-ref', 'fetch', ...FF_CHECK, 'merge'] },
     { on: 'main', mode: 'merge' as const, expected: ['symbolic-ref', 'fetch', 'checkout', 'diff', 'merge'] },
     { on: 'x', mode: 'merge' as const, expected: ['symbolic-ref', 'fetch', 'diff', 'merge'] }
   ])('atualizar ($mode) estando em $on', async ({ on, mode, expected }) => {
@@ -323,17 +329,49 @@ describe('GitRepository: processos git do checkout de branch remota', () => {
     expect(commands(processes)).toEqual(['symbolic-ref', 'fetch', 'diff', 'ls-files', 'merge'])
   })
 
-  it('HEAD destacado soma 1', async () => {
+  it('link rastreado que o remoto troca por pasta: o link é conferido no índice, com um ls-files a mais', async (ctx) => {
+    const t = await withRemoteBranches()
+    const outside = mkdtempSync(join(tmpdir(), 'gittools-link-'))
+    dirs.push(outside)
+    await t.git('config', 'core.symlinks', 'true')
+    // Um commit com o link em `x` e, a partir dele, o remoto troca o link por uma pasta.
+    await t.git('checkout', '-q', '-b', 'com-link', 'origin/x')
+    linkOrSkip(ctx, outside, join(t.dir, 'atalho'), 'dir')
+    await t.commit('link', {})
+    await t.git('push', '-q', 'origin', 'com-link:x')
+    await t.git('checkout', '-q', '-B', 'x', 'origin/x')
+    await t.git('checkout', '-q', '-b', 'vira-pasta', 'origin/x')
+    await t.git('rm', '-q', 'atalho')
+    await t.commit('atalho vira pasta', { 'atalho/dentro.txt': 'd\n' })
+    await t.git('push', '-q', 'origin', 'vira-pasta:x')
+    // A local diverge, para que o caminho seja o do merge.
+    await t.git('checkout', '-q', 'x')
+    await t.commit('local', { 'l.txt': 'l\n' })
+
+    const { result, processes } = await countGit(() => t.repo.checkoutAndUpdate('origin/x', 'merge'))
+    expect(result.ok).toBe(true)
+    expect(commands(processes)).toEqual(['symbolic-ref', 'fetch', 'diff', 'ls-files', 'ls-files', 'merge'])
+  })
+
+  it('HEAD destacado soma 1 (e a conferência no Windows)', async () => {
     const t = await withRemoteBranches()
     await t.git('checkout', '-q', '--detach')
     const { processes } = await countGit(() => t.repo.checkoutAndUpdate('origin/x', 'ff'))
-    expect(commands(processes)).toEqual(['symbolic-ref', 'rev-parse', 'fetch', 'checkout', 'merge'])
+    expect(commands(processes)).toEqual(['symbolic-ref', 'rev-parse', 'fetch', 'checkout', ...FF_CHECK, 'merge'])
   })
 
   it.each([
     // Recusado pela conferência de disco: o merge nem roda. O suspeito custa o `ls-files` e o segundo `diff`.
     { why: 'arquivo no disco', mode: 'merge' as const, expected: ['symbolic-ref', 'fetch', 'checkout', 'diff', 'ls-files', 'diff', 'checkout'] },
-    { why: 'recusa do git no avanço rápido', mode: 'ff' as const, expected: ['symbolic-ref', 'fetch', 'checkout', 'merge', 'checkout'] }
+    // No Windows o avanço rápido passa pela mesma conferência, então recusa antes do `merge`.
+    {
+      why: 'arquivo no disco no avanço rápido (Windows) ou recusa do git',
+      mode: 'ff' as const,
+      expected:
+        process.platform === 'win32'
+          ? ['symbolic-ref', 'fetch', 'checkout', 'diff', 'ls-files', 'diff', 'checkout']
+          : ['symbolic-ref', 'fetch', 'checkout', 'merge', 'checkout']
+    }
   ])('recusa com volta soma só a volta, sem status: $why', async ({ mode, expected }) => {
     const t = await withRemoteBranches()
     if (mode === 'merge') await diverge(t)
