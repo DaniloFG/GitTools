@@ -1252,7 +1252,8 @@ export class GitRepository implements RepoApi {
    */
   private async assertNothingOverwritten(target: string): Promise<void> {
     const { stdout } = await this.git(['diff', '-z', '--name-only', '--no-renames', '--diff-filter=A', 'HEAD', target, '--'])
-    const { found, links } = await this.entriesOnDisk(stdout.split('\0').filter(Boolean))
+    const added = stdout.split('\0').filter(Boolean)
+    const { found, links } = await this.entriesOnDisk(added)
     if (found.length === 0) return
     // Sem opção de exclusão, `--others` lista os não rastreados e os ignorados. `icase`: onde o disco não diferencia
     // maiúsculas, o `Segredo.env` ignorado é o arquivo que o `segredo.env` do remoto sobrescreveria.
@@ -1262,40 +1263,73 @@ export class GitRepository implements RepoApi {
         found.map((path) => `:(icase,literal)${path}`)
       )
     )
-    const loose = await this.looseLinks(links, untracked)
+    const { loose, covered } = await this.looseLinks(links, untracked)
     if (untracked.length === 0 && loose.length === 0) return
     // Só conta o que o remoto mexeu desde a base: o que a local deixou de rastrear e o remoto não tocou fica como está.
-    const remoteChanges = await this.gitInBatches(
-      ['--literal-pathspecs', 'diff', '-z', '--name-only', '--no-renames', `HEAD...${target}`, '--'],
-      found
+    const remoteChanges = splitNul(
+      await this.gitInBatches(
+        ['--literal-pathspecs', 'diff', '-z', '--name-only', '--no-renames', `HEAD...${target}`, '--'],
+        found
+      )
     )
-    const changed = new Set(splitNul(remoteChanges).flatMap(withParents))
+    const changed = new Set(remoteChanges.flatMap(withParents))
     const counting = new Set(found.filter((path) => changed.has(path)).map((path) => path.toLowerCase()))
+    const remote = this.addedByRemote(added, remoteChanges)
+    const linked = new Set(covered.map((path) => path.toLowerCase()))
     const blocked = [
-      ...untracked.filter((file) => withParents(file.toLowerCase()).some((path) => counting.has(path))),
+      ...untracked.filter((file) => {
+        const parents = withParents(file.toLowerCase())
+        // Dentro de um link que o índice cobre (junção no lugar de pasta rastreada), o ignorado só colide se o remoto
+        // acrescenta o mesmo caminho: sem isso, a pasta inteira travaria o merge por causa de um `build.log` alheio.
+        if (parents.slice(0, -1).some((path) => linked.has(path))) return this.collidesWithAdded(file, remote)
+        return parents.some((path) => counting.has(path))
+      }),
       ...loose.filter((link) => counting.has(link.toLowerCase()))
     ]
     if (blocked.length > 0) throw overwriteRefusal([...new Set(blocked)].sort())
   }
 
   /**
-   * Links do disco que não estão na lista de não rastreados e que o índice não cobre (nem o próprio link, nem um
-   * arquivo rastreado dentro dele). Um link rastreado o git troca sem atravessá-lo. Uma junção no lugar de pasta com
-   * arquivos rastreados é pasta comum para o git do Windows; recusá-la travaria quem moveu a pasta para outro disco.
-   * Um processo, e só se sobrar algum link para perguntar ao índice.
+   * O que o remoto acrescenta desde a base, em minúsculas: os caminhos do primeiro diff (o que o remoto traz e a local
+   * não tem) que o segundo diff também mostra como mexidos. A local que deixou de rastrear e o remoto não tocou fica
+   * de fora. `ancestors` são esses caminhos e as pastas deles, para o teste de "dentro dele".
    */
-  private async looseLinks(links: readonly string[], untracked: readonly string[]): Promise<string[]> {
+  private addedByRemote(added: readonly string[], remoteChanges: readonly string[]): { names: Set<string>; ancestors: Set<string> } {
+    const changed = new Set(remoteChanges.map((path) => path.toLowerCase()))
+    const names = new Set(added.map((path) => path.toLowerCase()).filter((path) => changed.has(path)))
+    return { names, ancestors: new Set([...names].flatMap(withParents)) }
+  }
+
+  /**
+   * Um não rastreado dentro de link coberto só colide com o remoto se ele acrescenta o mesmo caminho, uma pasta-mãe
+   * dele ou algo dentro dele. Em minúsculas, pelos conjuntos de `addedByRemote`: nada de comparar arquivo com arquivo.
+   */
+  private collidesWithAdded(file: string, remote: { names: Set<string>; ancestors: Set<string> }): boolean {
+    const lower = file.toLowerCase()
+    return withParents(lower).some((path) => remote.names.has(path)) || remote.ancestors.has(lower)
+  }
+
+  /**
+   * Links do disco que não estão na lista de não rastreados, divididos em `covered` (o índice cobre: o próprio link
+   * rastreado ou um arquivo rastreado dentro dele) e `loose` (solto). Um link rastreado o git troca sem atravessá-lo.
+   * Uma junção no lugar de pasta com arquivos rastreados é pasta comum para o git do Windows; recusá-la travaria quem
+   * moveu a pasta para outro disco. Um processo, e só se sobrar algum link para perguntar ao índice.
+   */
+  private async looseLinks(links: readonly string[], untracked: readonly string[]): Promise<{ loose: string[]; covered: string[] }> {
     const listed = new Set(untracked.map((path) => path.toLowerCase()))
     const candidates = links.filter((link) => !listed.has(link.toLowerCase()))
-    if (candidates.length === 0) return []
+    if (candidates.length === 0) return { loose: [], covered: [] }
     const tracked = splitNul(
       await this.gitInBatches(
         ['--no-literal-pathspecs', 'ls-files', '-z', '--'],
         candidates.map((path) => `:(icase,literal)${path}`)
       )
     )
-    const covered = new Set(tracked.flatMap((file) => withParents(file.toLowerCase())))
-    return candidates.filter((link) => !covered.has(link.toLowerCase()))
+    const indexed = new Set(tracked.flatMap((file) => withParents(file.toLowerCase())))
+    return {
+      loose: candidates.filter((link) => !indexed.has(link.toLowerCase())),
+      covered: candidates.filter((link) => indexed.has(link.toLowerCase()))
+    }
   }
 
   /**
