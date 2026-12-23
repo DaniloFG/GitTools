@@ -235,7 +235,7 @@ export const hi: Messages = {
       partialTag: 'आंशिक'
     },
     scope: { all: 'सभी branches', head: 'मौजूदा branch', ref: 'Branch: {ref}', refs: { one: '1 चुनी हुई ब्रांच', other: '{count} चुनी हुई ब्रांच' } },
-    badge: { remote: 'Remote branch', local: 'लोकल branch — इसे खींचें या यहाँ आइटम छोड़ें' },
+    badge: { remote: 'Remote branch', local: 'लोकल branch — इसे खींचें या यहाँ आइटम छोड़ें', more: 'और {count} अन्य' },
     search: {
       placeholder: 'ब्रांच, संदेश, लेखक, तारीख, समय या हैश खोजें…',
       help: 'ब्रांच या टैग के नाम, संदेश, लेखक, तारीख या समय (जैसे 21/10/2026, 2026-10-21, 14:30) या हैश की शुरुआत से इतिहास छानें। Enter पहले परिणाम पर जाता है; Esc साफ़ करता है।',

@@ -811,6 +811,58 @@ body.resizing * {
   color: var(--danger);
   border-color: var(--danger);
 }
+/* Contagem das etiquetas escondidas (`+N`): a dica lista os nomes. */
+.ref-more {
+  color: var(--text-muted);
+  cursor: default;
+}
+/*
+ * Coluna Message estreita: as etiquetas encolhem em "…" e o assunto cede primeiro (até 60 px). Os pesos são relativos e todos
+ * >= 1 (abaixo de 1 não absorvem o espaço todo): remota cede antes da local, e a atual é a última a encolher.
+ * Escopado em `.commit-main`; segmento de grupo é `display: block`, senão as reticências não se aplicam.
+ */
+.commit-main > .commit-subject {
+  flex-shrink: 99999;
+  min-width: 60px;
+}
+.commit-main > .ref,
+.commit-main > .ref-group {
+  flex-shrink: 10;
+  min-width: 28px;
+}
+/* 46 px: dois segmentos com padding e borda (~14 px cada) não podem vazar sobre a etiqueta vizinha. */
+.commit-main > .ref-group {
+  min-width: 46px;
+}
+.commit-main > .ref {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+/* Depois de `.commit-main > .ref`, de mesma especificidade: a branch atual encolhe menos que as outras. */
+.commit-main > .ref-current,
+.commit-main > .ref-group:has(> .ref-current) {
+  flex-shrink: 1;
+}
+.commit-main > .ref-group > .ref {
+  display: block;
+  flex-shrink: 9999;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+/* A local (primeiro segmento) vence a regra acima por ter `:first-child` (0,4,0): é ela que fica por último no grupo. */
+.commit-main > .ref-group > .ref:first-child {
+  flex-shrink: 1;
+  min-width: 0;
+}
+/* O respiro lateral não encolhe: com fonte larga, o das remotas (6 px) tomava o lugar do nome da branch atual. */
+.commit-main > .ref-group > .ref + .ref {
+  padding-inline: 4px;
+}
+.commit-main > .ref-more,
+.commit-main > .ref-head {
+  flex-shrink: 0;
+}
 /* Local e remotas do mesmo commit num rótulo só: cada segmento perde os cantos das divisas internas. Lógico (RTL). */
 .ref-group {
   display: inline-flex;

@@ -233,7 +233,8 @@ describe('ordem dos commits com a mesma data de committer', () => {
     expect(await subjects(t, 3)).toEqual(['c1', 'c2', 'c3'])
     expect(commands.filter((a) => a.includes('merge-base'))).toEqual([])
     expect(commands.filter((a) => a[0] === 'rev-list')).toHaveLength(1)
-    expect(commands).toHaveLength(PROCESSOS_ANTES)
+    // No Windows, um `log` a mais: a conferência de junção no caminho do que os commits tocam.
+    expect(commands).toHaveLength(PROCESSOS_ANTES + (process.platform === 'win32' ? 1 : 0))
   })
 
   it('empate com pai direto resolve sem abrir processo extra', async () => {

@@ -18,6 +18,7 @@ export interface Opcoes {
 export function parseArgs(argv: string[]): Opcoes
 export function fasesDoPlano(opcoes: Pick<Opcoes, 'so' | 'igualA'>): { nome: string; comando?: string[] }[]
 export function ultimasLinhas(texto: string, n?: number): string
+export function linhasDeFalha(texto: string, n?: number, teto?: number): string
 
 export function arvoreDe(ref: string, cwd: string): string
 export function compararArvores(refA: string, refB: string, cwd: string): { igual: boolean; arvoreA: string; arvoreB: string }

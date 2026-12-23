@@ -32,9 +32,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - File menus in History, Changes, Files and Compare share the same items, and "Open in editor" is named after the editor in use. The "Open in editor" button left the toolbar.
 - The conflict editor opens only regular files up to 2 MB.
 - In History, a local branch and its remote branch on the same commit now share one label.
+- In History, a commit with many branches and tags shows at most two labels and a "+N" whose tooltip lists the rest. The current branch always stays visible, and local branches come before remote branches and tags. Long names are shortened so the message stays visible.
 
 ### Fixed
 
+- A branch with the same name as a tag keeps its menu and double-click in History, and merge, push, compare and the other actions use the branch.
+- Remotes with a slash in their name (such as `my/remote`) are shown in full; checking out, updating and deleting their branches works, and so do adding, editing, renaming and removing the remote and choosing it in the push dialog.
+- A tag with the same name as a branch is listed by its own name, and deleting it, checking it out, comparing it and creating a branch from it use the tag.
+- History branch labels work when your git configuration sets `log.decorate` to `full`.
+- On Windows, switching or creating branches, merging, pulling, resetting, cherry-picking, reverting, rebasing, saving or applying a stash and restoring a file no longer write outside the repository through an untracked folder junction; the operation is refused and lists the path.
+- Bringing changes or lines from a commit no longer writes outside the repository through a symbolic link; the operation is refused and lists the path.
+- Bringing or restoring a file whose name has characters such as `[`, `]` or `*` no longer changes other files that match it as a pattern.
+- Removing a push URL from a remote works with Windows folder paths and no longer removes other URLs that contain the same text.
 - A renamed file with a small edit now shows only the changed lines, not the whole file as new, in Changes (staged), Compare and the file history.
 - The diff window now opens the whole file when "Whole file" is turned on in Settings.
 - Clicking "Uncommitted changes" in History updates the file panel.
@@ -55,6 +64,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Controls reached by keyboard have accessible names and a visible focus ring.
 - On Windows, a git command that finishes no longer fails with a "file is busy" error (EBUSY).
 - Clicking History, Changes or another screen button no longer reopens panels you closed or switches the tab you had selected.
+- A panel shown on more than one screen no longer replaces the tab you selected on another screen.
+- "Show changes" on the Conflicts screen brings back the Commit panel if you had closed it, so you can finish the merge.
+- Selecting a panel on a screen where you added it no longer reopens it on the screen where you closed it.
 
 ## [0.13.0] - 2026-11-11
 

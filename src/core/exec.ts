@@ -97,7 +97,18 @@ export function cleanMessage(text: string): string {
     .trim()
 }
 
-const BASE_ARGS = ['-c', 'core.quotepath=false', '-c', 'color.ui=false', '-c', 'advice.detachedHead=false']
+/**
+ * Opções globais de todo comando; ficam fora de `args`, que começa no subcomando.
+ * `core.warnAmbiguousRefs=true` é o padrão do git, fixado aqui porque a tela conta com ele: com `false` na
+ * configuração do usuário, a tag homônima de uma branch sairia como `x` no `%(refname:short)`, e a tela atingiria a
+ * branch no lugar da tag.
+ */
+const BASE_ARGS = [
+  '-c', 'core.quotepath=false',
+  '-c', 'color.ui=false',
+  '-c', 'advice.detachedHead=false',
+  '-c', 'core.warnAmbiguousRefs=true'
+]
 
 /**
  * Tempo de espera, depois do `exit` do git, por um `close` normal, quando o pedido foi parado (tempo limite ou
@@ -480,19 +491,15 @@ function execute(
     const stdout = Buffer.concat(out).toString('utf8')
     const stderr = Buffer.concat(err).toString('utf8')
     const exitCode = code ?? -1
-    if (timedOut) {
-      const message = t('gitTerminal.timeout', { seconds: Math.round((options.timeoutMs ?? 0) / 1000) })
+    if (timedOut || aborted) {
+      const message = timedOut
+        ? t('gitTerminal.timeout', { seconds: Math.round((options.timeoutMs ?? 0) / 1000) })
+        : t('core.gitCanceled')
       log.finish(-1, message)
-      reject(new GitError(message, args, -1, stdout, stderr, truncated))
-    } else if (aborted) {
-      const message = t('core.gitCanceled')
-      log.finish(-1, message)
-      reject(new GitError(message, args, -1, stdout, stderr, truncated, true))
-    } else if (stoppedAtLimit) {
-      // Parado de propósito no teto: o que chegou é o resultado, não um erro.
-      log.finish(exitCode)
-      resolve({ stdout, stderr, exitCode, truncated: true })
-    } else if ((options.okExitCodes ?? [0]).includes(exitCode)) {
+      // Com os dois, o tempo limite vem primeiro: não sai como cancelado.
+      reject(new GitError(message, args, -1, stdout, stderr, truncated, !timedOut))
+    } else if (stoppedAtLimit || (options.okExitCodes ?? [0]).includes(exitCode)) {
+      // Parado de propósito no teto (`truncated` já é verdadeiro): o que chegou é o resultado, não um erro.
       log.finish(exitCode)
       resolve({ stdout, stderr, exitCode, truncated })
     } else {

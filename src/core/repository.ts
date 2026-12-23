@@ -46,11 +46,13 @@ import { invalidIdentityField } from '../shared/commitIdentity'
 import { chunkArgs } from './chunk'
 import { GitError, runGit, type RunOptions, type RunResult } from './exec'
 import { openRegularFile, readRegularFile, resolveInside, resolveInsideParent, resolveInsideReal } from './paths'
+import { hasSeveralSlashes, readRemoteNames, splitRemoteRef } from './remoteNames'
 
+/** Saída de diff sem cor e sem programa externo de diff, qualquer que seja a configuração. */
+const PLAIN_DIFF = ['--no-color', '--no-ext-diff']
 const DIFF_ARGS = [
   'diff',
-  '--no-color',
-  '--no-ext-diff',
+  ...PLAIN_DIFF,
   '--no-textconv',
   '--full-index',
   '--src-prefix=a/',
@@ -87,6 +89,12 @@ const analyticsHash = (parts: string[]): string => createHash('sha1').update(['v
 /** Cede a vez ao event loop: o processo principal atende janelas e IPC entre um lote de registros e outro. */
 const yieldToLoop = () => new Promise<void>((resolve) => setImmediate(resolve))
 const RS = '\x1e'
+/**
+ * Vai em todo `log`/`show` cujo formato tem `%D`: com `log.decorate=full` na configuração do usuário, o `%D` sairia
+ * como `refs/heads/main`. Com a opção ele sai curto, e sem ligar os filtros de decoração (`log.excludeDecoration`),
+ * como faria `--decorate=short`.
+ */
+const NO_DECORATE = '--no-decorate'
 const ANALYTICS_FORMAT = '%x1e%H%x1f%P%x1f%aN%x1f%aE%x1f%cN%x1f%cE%x1f%at%x1f%ct%x1f%s%x1f%D%x1f%b%x1d'
 const COMMIT_FORMAT = ['%H', '%P', '%an', '%ae', '%at', '%s', '%D'].join('%x1f') + '%x1e'
 
@@ -107,9 +115,33 @@ function splitTrailers(body: string): { text: string; signedOff: boolean; coAuth
 
 type RefKind = 'ref' | 'commit' | 'branch' | 'branchName' | 'tagName'
 
+/** Erro com a mensagem traduzida. */
+const failure = (...message: Parameters<typeof t>) => new Error(t(...message))
+
 function assertRef(ref: string, kind: RefKind = 'ref'): void {
-  if (!ref || ref.startsWith('-') || /[\s\0]/.test(ref)) throw new Error(t(`core.invalidRef.${kind}`, { ref }))
+  if (!ref || ref.startsWith('-') || /[\s\0]/.test(ref)) throw failure(`core.invalidRef.${kind}`, { ref })
 }
+
+const assertCommit = (sha: string): void => assertRef(sha, 'commit')
+
+/** Resultado de uma operação que terminou sem conflito. */
+const succeeded = (message: string): OperationResult => ({ ok: true, message, conflicts: [] })
+
+/** Linhas não vazias de uma saída do git. */
+const nonEmptyLines = (output: string): string[] => output.split('\n').filter(Boolean)
+/** Campos não vazios de uma saída com `-z`. */
+const nulFields = (output: string): string[] => output.split('\0').filter(Boolean)
+/** Conjunto para comparar caminhos sem diferenciar maiúsculas. */
+const lowerSet = (paths: readonly string[]): Set<string> => new Set(paths.map((path) => path.toLowerCase()))
+/** Byte nulo no começo do conteúdo: binário. */
+const isBinary = (buffer: Buffer): boolean => buffer.subarray(0, 8000).includes(0)
+
+/** Saída 1 é uma resposta ("não"), e não um erro. */
+const ONE_IS_NO: RunOptions = { okExitCodes: [0, 1] }
+const VERIFY = ['rev-parse', '--verify', '--quiet']
+const VERIFY_HEAD = [...VERIFY, 'HEAD']
+/** Refs de um `log` de todo o histórico; HEAD só entra quando existe. */
+const allRefs = (hasHead: boolean): string[] => ['--branches', '--remotes', '--tags', ...(hasHead ? ['HEAD'] : [])]
 
 function parseCommitFields(fields: string[]): CommitInfo {
   const [sha, parents, author, email, date, subject, refs] = fields
@@ -124,30 +156,42 @@ function parseCommitFields(fields: string[]): CommitInfo {
   }
 }
 
-/** Saída do `git log` com COMMIT_FORMAT (registros separados por RS) em commits. */
-function parseLogOutput(stdout: string): CommitInfo[] {
+/** Registros do `git log` cujo formato termina em RS, sem a quebra de linha que o git põe entre eles. */
+function logRecords(stdout: string): string[] {
   return stdout
     .split(RS)
     .map((r) => r.replace(/^\n/, ''))
     .filter(Boolean)
-    .map((r) => parseCommitFields(r.split(FS)))
+}
+
+/** Saída do `git log` com COMMIT_FORMAT (registros separados por RS) em commits. */
+function parseLogOutput(stdout: string): CommitInfo[] {
+  return logRecords(stdout).map((r) => parseCommitFields(r.split(FS)))
+}
+
+/**
+ * Acrescenta a entrada de letra `status` cujos caminhos vêm depois de `parts[i]` (dois em renomeação e cópia, o antigo
+ * primeiro) e devolve quantos campos ela ocupa, contando o de `parts[i]`.
+ */
+function pushChange(files: ChangedFile[], status: string, parts: readonly string[], i: number): number {
+  if (status === 'R' || status === 'C') {
+    files.push({ status, oldPath: parts[i + 1], path: parts[i + 2] })
+    return 3
+  }
+  files.push({ status, path: parts[i + 1] })
+  return 2
 }
 
 function parseNameStatus(output: string): ChangedFile[] {
-  const parts = output.split('\0').filter((p) => p !== '')
+  const parts = nulFields(output)
   const files: ChangedFile[] = []
-  for (let i = 0; i < parts.length; i++) {
-    const status = parts[i]
-    if (status[0] === 'R' || status[0] === 'C') {
-      files.push({ status: status[0], oldPath: parts[i + 1], path: parts[i + 2] })
-      i += 2
-    } else {
-      files.push({ status: status[0], path: parts[i + 1] })
-      i += 1
-    }
-  }
+  for (let i = 0; i < parts.length; ) i += pushChange(files, parts[i][0], parts, i)
   return files
 }
+
+/** Contagens como o `--numstat` as escreve: "-" é arquivo binário. */
+const lineStats = (added: string, removed: string): LineStats =>
+  added === '-' ? { binary: true } : { additions: Number(added), deletions: Number(removed) }
 
 /**
  * Lê a saída de `git diff --numstat -z`: linhas adicionadas/removidas por arquivo (pelo caminho novo).
@@ -164,7 +208,7 @@ export function parseNumstat(output: string): Map<string, LineStats> {
       path = parts[i + 2] ?? ''
       i += 2
     }
-    stats.set(path, m[1] === '-' ? { binary: true } : { additions: Number(m[1]), deletions: Number(m[2]) })
+    stats.set(path, lineStats(m[1], m[2]))
   }
   return stats
 }
@@ -202,7 +246,7 @@ async function mapLimit<T>(items: readonly T[], limit: number, fn: (item: T) => 
 
 /** Linhas de um arquivo novo: todas são adições. Binário (byte nulo no começo) não tem contagem. */
 function countNewLines(buffer: Buffer): LineStats {
-  if (buffer.subarray(0, 8000).includes(0)) return { binary: true }
+  if (isBinary(buffer)) return { binary: true }
   const text = buffer.toString('utf8')
   const lines = text === '' ? 0 : text.split('\n').length - (text.endsWith('\n') ? 1 : 0)
   return { additions: lines, deletions: 0 }
@@ -240,14 +284,7 @@ export function parseCommitShow(output: string): CommitDetails {
   while (i < parts.length && parts[i].startsWith(':')) {
     // Metadado: ":modoA modoB shaA shaB STATUS". O STATUS é o último campo; R/C trazem dois caminhos.
     const meta = parts[i].split(' ')
-    const status = meta[meta.length - 1][0]
-    if (status === 'R' || status === 'C') {
-      files.push({ status, oldPath: parts[i + 1], path: parts[i + 2] })
-      i += 3
-    } else {
-      files.push({ status, path: parts[i + 1] })
-      i += 2
-    }
+    i += pushChange(files, meta[meta.length - 1][0], parts, i)
   }
   const stats = parseNumstat(parts.slice(i).join('\0'))
   return {
@@ -262,6 +299,11 @@ export function parseCommitShow(output: string): CommitDetails {
 function addStats(a: LineStats, b: LineStats): LineStats {
   if (a.binary || b.binary) return { binary: true }
   return { additions: (a.additions ?? 0) + (b.additions ?? 0), deletions: (a.deletions ?? 0) + (b.deletions ?? 0) }
+}
+
+/** `xy` são as duas letras do porcelain: a situação no índice e na pasta de trabalho. */
+function fileStatus(path: string, [index, worktree]: string, kind?: 'untracked' | 'conflicted'): FileStatus {
+  return { path, index, worktree, untracked: kind === 'untracked', conflicted: kind === 'conflicted' }
 }
 
 export function parseStatus(output: string): RepoStatus {
@@ -300,20 +342,13 @@ export function parseStatus(output: string): RepoStatus {
     const fields = p.split(' ')
     let entry: FileStatus | null = null
     if (p[0] === '1') {
-      entry = { path: fields.slice(8).join(' '), index: fields[1][0], worktree: fields[1][1], untracked: false, conflicted: false }
+      entry = fileStatus(fields.slice(8).join(' '), fields[1])
     } else if (p[0] === '2') {
-      entry = {
-        path: fields.slice(9).join(' '),
-        origPath: parts[++i],
-        index: fields[1][0],
-        worktree: fields[1][1],
-        untracked: false,
-        conflicted: false
-      }
+      entry = { ...fileStatus(fields.slice(9).join(' '), fields[1]), origPath: parts[++i] }
     } else if (p[0] === 'u') {
-      entry = { path: fields.slice(10).join(' '), index: fields[1][0], worktree: fields[1][1], untracked: false, conflicted: true }
+      entry = fileStatus(fields.slice(10).join(' '), fields[1], 'conflicted')
     } else if (p[0] === '?') {
-      entry = { path: p.slice(2), index: '?', worktree: '?', untracked: true, conflicted: false }
+      entry = fileStatus(p.slice(2), '??', 'untracked')
     }
     if (!entry) continue
     if (entry.conflicted) status.conflicted.push(entry)
@@ -362,13 +397,18 @@ function parseBlame(path: string, output: string): BlameResult {
   return result
 }
 
+/** Um trecho do nome do remoto, entre barras: não parece opção, não é oculto e não tem espaço. */
+const REMOTE_SEGMENT = /^[A-Za-z0-9][\w.-]*$/
+
 /** Acesso de alto nível a um repositório git, usado pela interface gráfica. */
 /** Valida nome e URL de um remote antes de passá-los ao git (nada que pareça opção ou tenha espaços). */
 function checkRemote(name: string, url: string): { name: string; url: string } {
   const cleanName = String(name ?? '').trim()
   const cleanUrl = String(url ?? '').trim()
-  if (!/^[A-Za-z0-9][\w.-]*$/.test(cleanName) || cleanName.endsWith('.lock') || cleanName.includes('..')) throw new Error(t('remotes.invalidName'))
-  if (!cleanUrl || cleanUrl.startsWith('-') || /[\0\r\n]/.test(cleanUrl)) throw new Error(t('remotes.invalidUrl'))
+  // O git aceita barra no nome (`my/remote`): a regra vale para cada trecho, o que recusa barra sobrando.
+  const valid = cleanName.split('/').every((part) => REMOTE_SEGMENT.test(part) && !part.endsWith('.lock'))
+  if (!valid || cleanName.includes('..')) throw failure('remotes.invalidName')
+  if (!cleanUrl || cleanUrl.startsWith('-') || /[\0\r\n]/.test(cleanUrl)) throw failure('remotes.invalidUrl')
   return { name: cleanName, url: cleanUrl }
 }
 
@@ -377,26 +417,64 @@ const BRANCH_FORMAT = [
   '%(refname)',
   '%(refname:short)',
   '%(objectname)',
-  '%(upstream:short)',
+  '%(upstream)',
   '%(upstream:track,nobracket)',
   '%(HEAD)',
   '%(committerdate:unix)',
   '%(contents:subject)'
 ].join('%1f')
 
-function parseBranches(stdout: string): BranchInfo[] {
+/** Alguma linha de BRANCH_FORMAT é uma ref remota com duas barras ou mais depois de `refs/remotes/`. */
+const SLASHED_REMOTE_REF = /^refs\/remotes\/[^/\x1f\n]*\/[^/\x1f\n]*\//m
+const NO_REMOTE_NAMES: ReadonlySet<string> = new Set()
+
+/** Ref completa de uma branch: sem ambiguidade com tag de mesmo nome. */
+const branchRef = (name: string) => `refs/heads/${name}`
+/** O nome curto de uma ref de branch; o que não é uma fica como está. */
+const shortBranch = (ref: string) => ref.replace(/^refs\/heads\//, '')
+
+/** A ref sem o prefixo de branch local ou remota. */
+const branchName = (fullRef: string) => fullRef.replace(/^refs\/(heads|remotes)\//, '')
+
+/**
+ * Nome de cada branch, por `fullRef`: a ref sem o prefixo, que é o que o `%D` do log traz. O `%(refname:short)` vira
+ * `heads/x` quando há uma tag `x`, e a etiqueta não achava a branch. Exceção: com local e remota de mesmo nome
+ * (`origin/x`), as duas ficam com o curto do git, para os nomes continuarem únicos.
+ */
+function branchNames(rows: readonly string[][]): Map<string, string> {
+  const locals = new Set<string>()
+  for (const [fullRef] of rows) if (fullRef.startsWith('refs/heads/')) locals.add(branchName(fullRef))
+  const shared = new Set<string>()
+  for (const [fullRef] of rows) if (fullRef.startsWith('refs/remotes/') && locals.has(branchName(fullRef))) shared.add(branchName(fullRef))
+  return new Map(rows.map(([fullRef, short]) => [fullRef, shared.has(branchName(fullRef)) ? short : branchName(fullRef)]))
+}
+
+/** `name` é a ref sem `refs/tags/`; o curto do git só vai em `rev` quando difere (branch ou remota de mesmo nome). */
+function tagInfo(fullRef: string, short: string, sha: string): TagInfo {
+  const name = fullRef.slice('refs/tags/'.length)
+  return { name, ...(short === name ? {} : { rev: short }), sha }
+}
+
+function parseBranches(stdout: string, remoteNames: ReadonlySet<string>): BranchInfo[] {
+  const rows = nonEmptyLines(stdout)
+    .map((line) => line.split(FS))
+    .filter(([fullRef]) => !fullRef.endsWith('/HEAD'))
+  const names = branchNames(rows)
   const branches: BranchInfo[] = []
-  for (const line of stdout.split('\n')) {
-    if (!line) continue
-    const [fullRef, name, sha, upstream, track, head, date, subject] = line.split(FS)
-    if (fullRef.endsWith('/HEAD')) continue
-    const remote = fullRef.startsWith('refs/remotes/') ? fullRef.split('/')[2] : null
+  for (const [fullRef, short, sha, upstream, track, head, date, subject] of rows) {
+    const name = names.get(fullRef) ?? short
+    const remote = fullRef.startsWith('refs/remotes/')
+      ? (splitRemoteRef(fullRef.slice('refs/remotes/'.length), remoteNames)?.remote ?? fullRef.split('/')[2])
+      : null
     branches.push({
       name,
+      // O curto do git é a forma sem ambiguidade: só vai quando o nome sozinho não serve como revisão.
+      ...(short === name ? {} : { rev: short }),
       fullRef,
       remote,
       sha,
-      upstream: upstream || null,
+      // Igual ao `name` da branch acompanhada; se ela não existe mais, a ref sem o prefixo.
+      upstream: upstream ? (names.get(upstream) ?? branchName(upstream)) : null,
       ahead: Number(/ahead (\d+)/.exec(track)?.[1] ?? 0),
       behind: Number(/behind (\d+)/.exec(track)?.[1] ?? 0),
       current: head === '*',
@@ -417,6 +495,40 @@ const REFUSED_FILES_SHOWN = 10
 /** Conferências de disco ao mesmo tempo antes de um merge. */
 const DISK_CHECKS_AT_ONCE = 8
 
+/**
+ * O que a conferência de junção vai acompanhar: a troca (`switch`), a troca que pode ter de ser desfeita (`round-trip`,
+ * a ida do `checkoutAndUpdate`), o merge comum ou a árvore de uma revisão que outra operação vai pôr no disco (`tree`).
+ */
+type LinkCheck = 'switch' | 'round-trip' | 'merge' | 'tree'
+
+/** Os caminhos pedidos são nomes, nunca padrões: um arquivo chamado `*.txt` ou `:(top)x` é só um arquivo. */
+const LITERAL = '--literal-pathspecs'
+/** Cada item numa linha, para os comandos que leem a entrada padrão: a linha de comando não tem esse tamanho. */
+const asLines = (items: readonly string[]) => items.map((item) => `${item}\n`).join('')
+
+/** Só o git do Windows atravessa junção. Função, e não constante: os testes trocam a plataforma em execução. */
+const onWindows = () => process.platform === 'win32'
+
+/** Só os caminhos, inteiros (`-z`) e com a renomeação como remoção e criação: os dois lados contam. */
+const ONLY_NAMES = ['-z', '--name-only', '--no-renames']
+
+/**
+ * `log` que só lista os caminhos tocados, com as revisões pela entrada padrão. A configuração do usuário não muda a
+ * saída: sem isso o merge ou o commit raiz sairiam vazios, e o texto da assinatura grudaria num nome. Sem teto, porque
+ * um caminho cortado ficaria sem conferência; a saída acompanha o que a operação vai repetir.
+ */
+const TOUCHED_ARGS = [
+  '-c',
+  'log.diffMerges=separate',
+  'log',
+  '--root',
+  '--no-show-signature',
+  '--format=',
+  ...ONLY_NAMES,
+  '--ignore-missing',
+  '--stdin'
+]
+
 /** O caminho e as pastas acima dele: `a/b/c` dá `a`, `a/b` e `a/b/c`. */
 function withParents(path: string): string[] {
   const names = path.split('/')
@@ -425,14 +537,14 @@ function withParents(path: string): string[] {
 
 /** Nomes das saídas com `-z` de um comando rodado em lotes. */
 function splitNul(results: readonly RunResult[]): string[] {
-  return results.flatMap((r) => r.stdout.split('\0').filter(Boolean))
+  return results.flatMap((r) => nulFields(r.stdout))
 }
 
 /** Recusa que lista os arquivos que seriam sobrescritos, com teto. */
 function overwriteRefusal(files: readonly string[]): Error {
   const shown = files.slice(0, REFUSED_FILES_SHOWN)
   if (files.length > shown.length) shown.push(t('core.otherFiles', { count: files.length - shown.length }))
-  return new Error(t('core.overwritten', { files: shown.join('\n') }))
+  return failure('core.overwritten', { files: shown.join('\n') })
 }
 
 /**
@@ -451,8 +563,8 @@ function explainRefusal(error: unknown): unknown {
   }
   if (files.size > 0) return overwriteRefusal([...files])
   const worktree = /is already (?:used by worktree|checked out) at '(.*)'/.exec(error.stderr)
-  if (worktree) return new Error(t('core.branchInWorktree', { path: worktree[1] }))
-  if (error.stderr.includes('Not possible to fast-forward')) return new Error(t('core.notFastForward'))
+  if (worktree) return failure('core.branchInWorktree', { path: worktree[1] })
+  if (error.stderr.includes('Not possible to fast-forward')) return failure('core.notFastForward')
   return error
 }
 
@@ -486,6 +598,12 @@ async function readFileHead(full: string, bytes: number): Promise<Buffer> {
   }
 }
 
+/** Linhas `pick` do `sequencer/todo`; sem o arquivo, nenhuma. */
+async function readPicks(todoPath: string): Promise<string[]> {
+  const todo = await readFile(todoPath, 'utf8').catch(() => '')
+  return todo.split('\n').filter((l) => /^\s*pick\b/.test(l))
+}
+
 export class GitRepository implements RepoApi {
   private emptyTreeSha: string | null = null
   /** Renomeados no stage (caminho novo → antigo), da última leitura de `status()`. */
@@ -517,8 +635,8 @@ export class GitRepository implements RepoApi {
   /** Pasta .git deste repositório. Só vai ao git na primeira vez (ou se a instância foi criada direto). */
   gitDir(): Promise<string> {
     if (!this.gitDirPath) {
-      this.gitDirPath = this.git(['rev-parse', '--absolute-git-dir']).then(
-        ({ stdout }) => resolve(this.root, stdout.trim()),
+      this.gitDirPath = this.output(['rev-parse', '--absolute-git-dir']).then(
+        (stdout) => resolve(this.root, stdout.trim()),
         (error) => {
           // Falha não fica guardada: a próxima chamada tenta de novo.
           this.gitDirPath = null
@@ -536,6 +654,30 @@ export class GitRepository implements RepoApi {
 
   private git(args: string[], options?: RunOptions) {
     return runGit(this.root, args, options)
+  }
+
+  /** Só a saída do comando. */
+  private async output(args: string[], options?: RunOptions): Promise<string> {
+    return (await this.git(args, options)).stdout
+  }
+
+  /** Pergunta de sim ou não ao git: saída 0 é sim, 1 é não; outra é erro. */
+  private async exitsZero(args: string[]): Promise<boolean> {
+    return (await this.git(args, ONE_IS_NO)).exitCode === 0
+  }
+
+  /** Remotos do config, do disco (sem processo quando a pasta .git já é conhecida, como depois do `open`). */
+  private remoteNames(): Promise<ReadonlySet<string>> {
+    return this.gitDir().then(readRemoteNames, () => NO_REMOTE_NAMES)
+  }
+
+  /** `splitRemoteRef` com os remotos lidos só quando há mais de um lugar onde cortar. */
+  private async splitRemote(short: string) {
+    return splitRemoteRef(short, hasSeveralSlashes(short) ? await this.remoteNames() : NO_REMOTE_NAMES)
+  }
+
+  private async parseBranchLines(stdout: string): Promise<BranchInfo[]> {
+    return parseBranches(stdout, SLASHED_REMOTE_REF.test(stdout) ? await this.remoteNames() : NO_REMOTE_NAMES)
   }
 
   /**
@@ -556,8 +698,8 @@ export class GitRepository implements RepoApi {
   private pathspecFileSupport: Promise<boolean> | null = null
 
   private supportsPathspecFile(): Promise<boolean> {
-    this.pathspecFileSupport ??= this.git(['--version']).then(
-      ({ stdout }) => {
+    this.pathspecFileSupport ??= this.output(['--version']).then(
+      (stdout) => {
         const [, major, minor] = /(\d+)\.(\d+)/.exec(stdout) ?? []
         return Number(major) > 2 || (Number(major) === 2 && Number(minor) >= 25)
       },
@@ -586,7 +728,8 @@ export class GitRepository implements RepoApi {
    * lote (sem ele, o lote que só tivesse um dos dois lados sairia como remoção ou criação).
    */
   private async patchForPaths(base: string, sha: string, paths: string[]): Promise<string> {
-    const results = await this.gitInBatches([...DIFF_ARGS, '--binary', '--no-renames', base, sha, '--'], paths)
+    const prefix = [LITERAL, ...DIFF_ARGS, '--binary', '--no-renames', base, sha, '--']
+    const results = await this.gitInBatches(prefix, paths)
     return results.map((r) => r.stdout).join('')
   }
 
@@ -605,15 +748,15 @@ export class GitRepository implements RepoApi {
    * O caminho de atualização da tela pede sem contagens; só as telas que as mostram pedem com (ver `wants.stats`).
    */
   async status(includeStats = false): Promise<RepoStatus> {
-    const { stdout } = await this.git(['status', '--porcelain=v2', '-z', '--branch', '--untracked-files=all'])
+    const stdout = await this.output(['status', '--porcelain=v2', '-z', '--branch', '--untracked-files=all'])
     const status = parseStatus(stdout)
     // Guarda o nome antigo dos renomeados no stage: o diff de um deles acha a renomeação sem o chamador passar
     // `oldPath` e sem processo git a mais (#161).
     this.stagedRenames = new Map(status.staged.flatMap((f) => (f.origPath ? [[f.path, f.origPath] as const] : [])))
     if (!includeStats) return status
     const [unstaged, staged] = await Promise.all([
-      this.git(['diff', '--numstat', '-z', '--no-color', '--no-ext-diff', '--']).then((r) => parseNumstat(r.stdout)),
-      this.git(['diff', '--cached', '--numstat', '-z', '-M', '--no-color', '--no-ext-diff', '--']).then((r) => parseNumstat(r.stdout))
+      this.output(['diff', '--numstat', '-z', ...PLAIN_DIFF, '--']).then(parseNumstat),
+      this.output(['diff', '--cached', '--numstat', '-z', '-M', ...PLAIN_DIFF, '--']).then(parseNumstat)
     ])
     status.staged = withStats(status.staged, staged)
     const counted = await this.untrackedStatsFor(status.unstaged.filter((f) => f.untracked).map((f) => f.path))
@@ -659,54 +802,48 @@ export class GitRepository implements RepoApi {
   }
 
   async branches(): Promise<BranchInfo[]> {
-    const { stdout } = await this.git(['for-each-ref', `--format=${BRANCH_FORMAT}`, 'refs/heads', 'refs/remotes'])
-    return parseBranches(stdout)
+    const stdout = await this.output(['for-each-ref', `--format=${BRANCH_FORMAT}`, 'refs/heads', 'refs/remotes'])
+    return this.parseBranchLines(stdout)
   }
 
   async tags(): Promise<TagInfo[]> {
-    const { stdout } = await this.git([
+    const stdout = await this.output([
       'for-each-ref',
       '--sort=-creatordate',
-      '--format=%(refname:short)%1f%(objectname)%1f%(*objectname)',
+      '--format=%(refname)%1f%(refname:short)%1f%(objectname)%1f%(*objectname)',
       'refs/tags'
     ])
-    return stdout
-      .split('\n')
-      .filter(Boolean)
-      .map((line) => {
-        const [name, sha, peeled] = line.split(FS)
-        return { name, sha: peeled || sha }
-      })
+    return nonEmptyLines(stdout).map((line) => {
+      const [fullRef, short, sha, peeled] = line.split(FS)
+      return tagInfo(fullRef, short, peeled || sha)
+    })
   }
 
   /** Branches e tags num único comando git (a interface precisa das duas a cada atualização). */
   async refs(): Promise<RepoRefs> {
     const format = `${BRANCH_FORMAT}%1f%(*objectname)%1f%(creatordate:unix)`
-    const { stdout } = await this.git(['for-each-ref', `--format=${format}`, 'refs/heads', 'refs/remotes', 'refs/tags'])
+    const stdout = await this.output(['for-each-ref', `--format=${format}`, 'refs/heads', 'refs/remotes', 'refs/tags'])
     const branchLines: string[] = []
-    const tags: { name: string; sha: string; date: number }[] = []
+    const tags: { tag: TagInfo; date: number }[] = []
     for (const line of stdout.split('\n')) {
       if (!line) continue
       const fields = line.split(FS)
       if (fields[0].startsWith('refs/tags/')) {
-        // nome curto, objeto (ou o objeto apontado, se a tag é anotada) e data de criação
-        tags.push({ name: fields[1], sha: fields[8] || fields[2], date: Number(fields[9]) || 0 })
+        // ref, nome curto, objeto (ou o objeto apontado, se a tag é anotada) e data de criação
+        tags.push({ tag: tagInfo(fields[0], fields[1], fields[8] || fields[2]), date: Number(fields[9]) || 0 })
       } else branchLines.push(fields.slice(0, 8).join(FS))
     }
     // Mesma ordem de `tags()`: mais recentes primeiro e, em empate, pelo nome.
-    tags.sort((a, b) => b.date - a.date || (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
-    return { branches: parseBranches(branchLines.join('\n')), tags: tags.map(({ name, sha }) => ({ name, sha })) }
+    tags.sort((a, b) => b.date - a.date || (a.tag.name < b.tag.name ? -1 : a.tag.name > b.tag.name ? 1 : 0))
+    return { branches: await this.parseBranchLines(branchLines.join('\n')), tags: tags.map(({ tag }) => tag) }
   }
 
   async stashes(): Promise<StashInfo[]> {
-    const { stdout } = await this.git(['stash', 'list', '--format=%gd%x1f%H%x1f%at%x1f%gs'])
-    return stdout
-      .split('\n')
-      .filter(Boolean)
-      .map((line, index) => {
-        const [ref, sha, date, message] = line.split(FS)
-        return { ref, index, sha, date: Number(date) * 1000, message }
-      })
+    const stdout = await this.output(['stash', 'list', '--format=%gd%x1f%H%x1f%at%x1f%gs'])
+    return nonEmptyLines(stdout).map((line, index) => {
+      const [ref, sha, date, message] = line.split(FS)
+      return { ref, index, sha, date: Number(date) * 1000, message }
+    })
   }
 
   async log(options: LogOptions = {}): Promise<CommitInfo[]> {
@@ -719,30 +856,29 @@ export class GitRepository implements RepoApi {
       const args = this.logArgs(options, refs, true)
       let stdout: string | null = null
       try {
-        stdout = (await this.git(args)).stdout
+        stdout = await this.output(args)
       } catch {
         this.headBorn = false
       }
       if (stdout !== null) return parseLogOutput(stdout)
     }
     // Só precisamos saber se já existe commit: um rev-parse custa bem menos que um status completo.
-    const hasHead = (await this.git(['rev-parse', '--verify', '--quiet', 'HEAD'], { okExitCodes: [0, 1] })).exitCode === 0
+    const hasHead = await this.exitsZero(VERIFY_HEAD)
     if (hasHead) this.headBorn = true
     if (!hasHead && !options.all && refs.length === 0) return []
-    const { stdout } = await this.git(this.logArgs(options, refs, hasHead))
+    const stdout = await this.output(this.logArgs(options, refs, hasHead))
     return parseLogOutput(stdout)
   }
 
   /** Argumentos do `git log` de `log()`: HEAD só entra quando existe (`hasHead`). */
   private logArgs(options: LogOptions, refs: string[], hasHead: boolean): string[] {
-    const args = ['log', `--format=${COMMIT_FORMAT}`, '--topo-order', `-n${options.limit ?? 500}`]
+    const args = ['log', NO_DECORATE, `--format=${COMMIT_FORMAT}`, '--topo-order', `-n${options.limit ?? 500}`]
     // Página seguinte do histórico. Valida antes de ir ao git: um número inválido não pode virar um argumento.
     const skip = Math.floor(options.skip ?? 0)
     if (!(skip >= 0)) throw new Error(`Deslocamento do histórico inválido: ${options.skip}`)
     if (skip > 0) args.push(`--skip=${skip}`)
     if (options.all) {
-      args.push('--branches', '--remotes', '--tags')
-      if (hasHead) args.push('HEAD')
+      args.push(...allRefs(hasHead))
     } else if (refs.length > 0) {
       for (const ref of refs) assertRef(ref)
       args.push(...refs)
@@ -760,16 +896,16 @@ export class GitRepository implements RepoApi {
    * primeiro pai (o mesmo que `parents[0]`); o commit raiz sai contra a árvore vazia, como o `git show` faz por padrão.
    */
   async commitDetails(sha: string): Promise<CommitDetails> {
-    assertRef(sha, 'commit')
-    const { stdout } = await this.git([
+    assertCommit(sha)
+    const stdout = await this.output([
       'show',
+      NO_DECORATE,
       `--format=${COMMIT_DETAILS_FORMAT}`,
       '-z',
       '--raw',
       '--numstat',
       '-M',
-      '--no-color',
-      '--no-ext-diff',
+      ...PLAIN_DIFF,
       '-m',
       '--first-parent',
       sha,
@@ -781,10 +917,10 @@ export class GitRepository implements RepoApi {
   /** Arquivos diferentes entre duas versões, com as linhas adicionadas/removidas de cada um. */
   private async filesBetween(from: string, to: string): Promise<ChangedFile[]> {
     const [names, numstat] = await Promise.all([
-      this.git(['diff', '--name-status', '-z', '-M', '--no-color', from, to, '--']),
-      this.git(['diff', '--numstat', '-z', '-M', '--no-color', '--no-ext-diff', from, to, '--'])
+      this.output(['diff', '--name-status', '-z', '-M', '--no-color', from, to, '--']),
+      this.output(['diff', '--numstat', '-z', '-M', ...PLAIN_DIFF, from, to, '--'])
     ])
-    return withStats(parseNameStatus(names.stdout), parseNumstat(numstat.stdout))
+    return withStats(parseNameStatus(names), parseNumstat(numstat))
   }
 
   async filesChangedBy(shas: string[]): Promise<ChangedFile[]> {
@@ -802,7 +938,7 @@ export class GitRepository implements RepoApi {
 
   private async emptyTree(): Promise<string> {
     if (!this.emptyTreeSha) {
-      const { stdout } = await this.git(['hash-object', '-t', 'tree', '--stdin'], { input: '' })
+      const stdout = await this.output(['hash-object', '-t', 'tree', '--stdin'], { input: '' })
       this.emptyTreeSha = stdout.trim()
     }
     return this.emptyTreeSha
@@ -833,7 +969,7 @@ export class GitRepository implements RepoApi {
       case 'staged':
         return capped([...args, '--cached', '-M', ...pathArgs])
       case 'commit': {
-        assertRef(source.sha, 'commit')
+        assertCommit(source.sha)
         // `sha^` é o primeiro pai (o mesmo que parents[0]), sem o `rev-list` que antes achava o pai: um processo a menos.
         try {
           return await capped([...args, '-M', `${source.sha}^`, source.sha, ...pathArgs])
@@ -852,7 +988,7 @@ export class GitRepository implements RepoApi {
   }
 
   private async isUntracked(path: string): Promise<boolean> {
-    const { stdout } = await this.git(['ls-files', '--others', '--exclude-standard', '-z', '--', path])
+    const stdout = await this.output(['ls-files', '--others', '--exclude-standard', '-z', '--', path])
     return stdout.split('\0').includes(path)
   }
 
@@ -889,7 +1025,7 @@ export class GitRepository implements RepoApi {
     }
     const capped = !uncapped && stat.size > DIFF_MAX_BYTES
     let buffer = capped ? await readFileHead(full, DIFF_MAX_BYTES) : await readRegularFile(full)
-    if (buffer.subarray(0, 8000).includes(0)) {
+    if (isBinary(buffer)) {
       file.binary = true
       return file
     }
@@ -925,8 +1061,8 @@ export class GitRepository implements RepoApi {
   private resolveOperationPaths(): Promise<string[]> {
     if (!this.operationPaths) {
       const names = ['MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'rebase-merge', 'rebase-apply', 'sequencer/todo']
-      this.operationPaths = this.git(['rev-parse', ...names.flatMap((n) => ['--git-path', n])]).then(
-        ({ stdout }) => stdout.split('\n').filter(Boolean).map((p) => resolve(this.root, p)),
+      this.operationPaths = this.output(['rev-parse', ...names.flatMap((n) => ['--git-path', n])]).then(
+        (stdout) => nonEmptyLines(stdout).map((p) => resolve(this.root, p)),
         (error) => {
           this.operationPaths = null
           throw error
@@ -943,23 +1079,16 @@ export class GitRepository implements RepoApi {
     const readNumber = async (p: string) => Number((await readFile(p, 'utf8').catch(() => '0')).trim())
     // Só o sistema de arquivos, em paralelo: são seis verificações de existência, sem processo git.
     const [hasMerge, hasCherry, hasRevert, hasRebaseMerge, hasRebaseApply, hasSequencer] = await Promise.all(
-      [merge, cherry, revert, rebaseMerge, rebaseApply, sequencer].map(exists)
+      paths.map(exists)
     )
+    const rebaseAt = async (dir: string, step: string, total: string): Promise<OperationState> => ({
+      kind: 'rebase',
+      step: await readNumber(join(dir, step)),
+      total: await readNumber(join(dir, total))
+    })
 
-    if (hasRebaseMerge) {
-      return {
-        kind: 'rebase',
-        step: await readNumber(join(rebaseMerge, 'msgnum')),
-        total: await readNumber(join(rebaseMerge, 'end'))
-      }
-    }
-    if (hasRebaseApply) {
-      return {
-        kind: 'rebase',
-        step: await readNumber(join(rebaseApply, 'next')),
-        total: await readNumber(join(rebaseApply, 'last'))
-      }
-    }
+    if (hasRebaseMerge) return rebaseAt(rebaseMerge, 'msgnum', 'end')
+    if (hasRebaseApply) return rebaseAt(rebaseApply, 'next', 'last')
     if (hasCherry) {
       const progress = hasSequencer ? await this.cherryProgress(sequencer) : {}
       return { kind: 'cherry-pick', head: await readHead(cherry), ...progress }
@@ -978,8 +1107,7 @@ export class GitRepository implements RepoApi {
   /** `sequencer/todo` é desta sequência (e não de uma anterior ainda aberta): mesmos commits, na mesma ordem. */
   private async isSequenceOf(ordered: string[]): Promise<boolean> {
     const sequencer = (await this.resolveOperationPaths())[5]
-    const todo = await readFile(sequencer, 'utf8').catch(() => '')
-    const picks = todo.split('\n').filter((l) => /^\s*pick\b/.test(l)).map((l) => l.trim().split(/\s+/)[1] ?? '')
+    const picks = (await readPicks(sequencer)).map((l) => l.trim().split(/\s+/)[1] ?? '')
     return picks.length === ordered.length && picks.every((short, i) => short !== '' && ordered[i].startsWith(short))
   }
 
@@ -988,8 +1116,7 @@ export class GitRepository implements RepoApi {
    * faltam. Só vale se o total conhecido cobre o que falta (senão a lista é de outra operação).
    */
   private async cherryProgress(todoPath: string): Promise<{ step?: number; total?: number }> {
-    const todo = await readFile(todoPath, 'utf8').catch(() => '')
-    const remaining = todo.split('\n').filter((l) => /^\s*pick\b/.test(l)).length
+    const remaining = (await readPicks(todoPath)).length
     const total = this.cherryTotal
     if (remaining === 0 || total < remaining || total < 2) return {}
     return { step: total - remaining + 1, total }
@@ -1024,7 +1151,7 @@ export class GitRepository implements RepoApi {
     // depois do corte só existem na leitura sem teto (são as que aparecem após "mostrar mesmo assim").
     const files = await this.diff({ ...source, path, uncapped: true })
     const file = files.find((f) => f.path === path || f.oldPath === path)
-    if (!file) throw new Error(t('core.noChangesIn', { path }))
+    if (!file) throw failure('core.noChangesIn', { path })
     return file
   }
 
@@ -1032,7 +1159,8 @@ export class GitRepository implements RepoApi {
     const file = await this.findFile(source, path)
     const reverse = action === 'unstage' || action === 'discard'
     const patch = buildPartialPatch(file, lines, reverse)
-    if (!patch) throw new Error(t('core.noLinesSelected'))
+    if (!patch) throw failure('core.noLinesSelected')
+    if (action === 'apply') await this.assertNotThroughLink([file.path])
     const args = ['apply', '--whitespace=nowarn']
     if (action === 'stage' || action === 'unstage') args.push('--cached')
     if (reverse) args.push('-R')
@@ -1044,7 +1172,7 @@ export class GitRepository implements RepoApi {
       if (action === 'apply') return this.conflictResult(error)
       throw error
     }
-    return { ok: true, message: t(`core.lines.${action}`, { count: lines.length }), conflicts: [] }
+    return succeeded(t(`core.lines.${action}`, { count: lines.length }))
   }
 
   /**
@@ -1055,14 +1183,14 @@ export class GitRepository implements RepoApi {
    * Sem `options` os argumentos são exatamente os de antes.
    */
   async commit(message: string, amend = false, options?: CommitIdentity | null): Promise<void> {
-    if (!message.trim()) throw new Error(t('core.commitMessageRequired'))
+    if (!message.trim()) throw failure('core.commitMessageRequired')
     // `null` chega pelo canal da extensão (JSON troca `undefined` por `null`).
     const { author, date } = options ?? {}
     if (author !== undefined || date !== undefined) {
-      if (!amend) throw new Error(t('core.commitOptionsNeedAmend'))
+      if (!amend) throw failure('core.commitOptionsNeedAmend')
       const invalid = invalidIdentityField({ author, date })
-      if (invalid === 'author') throw new Error(t('core.authorInvalid'))
-      if (invalid === 'date') throw new Error(t('core.authorDateInvalid'))
+      if (invalid === 'author') throw failure('core.authorInvalid')
+      if (invalid === 'date') throw failure('core.authorDateInvalid')
     }
     await this.git(
       [
@@ -1079,19 +1207,26 @@ export class GitRepository implements RepoApi {
 
   /** Troca só a mensagem do HEAD: o `--only` sem caminhos deixa de fora o que estiver em stage. */
   async rewordHead(message: string): Promise<void> {
-    if (!message.trim()) throw new Error(t('core.commitMessageRequired'))
+    if (!message.trim()) throw failure('core.commitMessageRequired')
     await this.git(['commit', '--amend', '--only', '--allow-empty', '-F', '-'], { input: message })
   }
 
   // --------------------------------------------------------------- branches
 
-  private async refExists(ref: string): Promise<boolean> {
-    const { exitCode } = await this.git(['show-ref', '--verify', '--quiet', ref], { okExitCodes: [0, 1] })
-    return exitCode === 0
+  private refExists(ref: string): Promise<boolean> {
+    return this.exitsZero(['show-ref', '--verify', '--quiet', ref])
   }
 
-  /** `git checkout` com as recusas conhecidas traduzidas. */
-  private async switchTo(args: string[]): Promise<void> {
+  private isCommit(rev: string): Promise<boolean> {
+    return this.exitsZero([...VERIFY, `${rev}^{commit}`])
+  }
+
+  /**
+   * `git checkout` com as recusas conhecidas traduzidas. `target` é o que a troca vai pôr no disco, para a conferência
+   * de junção: a ref completa quando é branch, porque o `checkout` prefere a branch e o `diff` prefere a tag homônima.
+   */
+  private async switchTo(args: string[], target?: string, check?: LinkCheck): Promise<void> {
+    if (target) await this.assertNoLooseLinks(target, check)
     try {
       await this.git(['checkout', ...args])
     } catch (error) {
@@ -1101,18 +1236,22 @@ export class GitRepository implements RepoApi {
 
   async checkout(ref: string): Promise<void> {
     assertRef(ref)
-    if (!(await this.refExists(`refs/heads/${ref}`)) && (await this.refExists(`refs/remotes/${ref}`))) {
-      const local = ref.slice(ref.indexOf('/') + 1)
-      if (await this.refExists(`refs/heads/${local}`)) await this.switchTo([local, '--'])
-      else await this.switchTo(['--track', ref, '--'])
+    const isBranch = await this.refExists(branchRef(ref))
+    if (!isBranch && (await this.refExists(`refs/remotes/${ref}`))) {
+      const local = (await this.splitRemote(ref))?.branch ?? ref
+      assertRef(local, 'branch')
+      if (await this.refExists(branchRef(local))) await this.switchTo([local, '--'], branchRef(local))
+      // O nome da local vai explícito: `--track <ref>` cortaria na primeira barra e criaria `remote/x` em `my/remote`.
+      // A ref completa, a mesma conferida: pelo nome curto, uma tag `origin/x` disputaria com a remota.
+      else await this.switchTo(['-b', local, '--track', `refs/remotes/${ref}`, '--'], `refs/remotes/${ref}`)
       return
     }
-    await this.switchTo([ref, '--'])
+    await this.switchTo([ref, '--'], isBranch ? branchRef(ref) : ref)
   }
 
   /** A branch em que o HEAD está (`refs/heads/x`); null se destacado. */
   private async headRef(): Promise<string | null> {
-    const { exitCode, stdout } = await this.git(['symbolic-ref', '-q', 'HEAD'], { okExitCodes: [0, 1] })
+    const { exitCode, stdout } = await this.git(['symbolic-ref', '-q', 'HEAD'], ONE_IS_NO)
     return exitCode === 0 ? stdout.trim() : null
   }
 
@@ -1122,9 +1261,11 @@ export class GitRepository implements RepoApi {
    */
   private async returnTo(origin: string, branch: string, reason: unknown): Promise<void> {
     try {
+      // Sem a conferência de junção, de propósito: a ida já recusou a junção solta no caminho do que a volta recria.
+      // A que sobra é a pasta rastreada da origem (aceita), e recusar a volta deixaria a pessoa presa na outra branch.
       await this.switchTo(['--no-overwrite-ignore', origin, '--'])
     } catch {
-      if ((await this.headRef()) === `refs/heads/${branch}`) throw new Error(`${reasonOf(reason)}\n${t('core.stayedOn', { branch })}`)
+      if ((await this.headRef()) === branchRef(branch)) throw new Error(`${reasonOf(reason)}\n${t('core.stayedOn', { branch })}`)
     }
   }
 
@@ -1132,7 +1273,7 @@ export class GitRepository implements RepoApi {
   async aheadBehind(a: string, b: string): Promise<{ ahead: number; behind: number }> {
     assertRef(a)
     assertRef(b)
-    const { stdout } = await this.git(['rev-list', '--left-right', '--count', `${a}...${b}`, '--'])
+    const stdout = await this.output(['rev-list', '--left-right', '--count', `${a}...${b}`, '--'])
     const [ahead, behind] = stdout.trim().split(/\s+/).map(Number)
     return { ahead, behind }
   }
@@ -1144,30 +1285,29 @@ export class GitRepository implements RepoApi {
    */
   async checkoutAndUpdate(ref: string, mode: 'ff' | 'merge'): Promise<OperationResult> {
     assertRef(ref)
-    const slash = ref.indexOf('/')
-    const remote = ref.slice(0, slash)
-    const branch = ref.slice(slash + 1)
-    if (slash <= 0 || !branch || FORBIDDEN_IN_BRANCH.test(ref)) throw new Error(t('core.invalidRef.ref', { ref }))
+    const parts = FORBIDDEN_IN_BRANCH.test(ref) ? null : await this.splitRemote(ref)
+    if (!parts) throw failure('core.invalidRef.ref', { ref })
+    const { remote, branch } = parts
     assertRef(remote)
     assertRef(branch, 'branch')
-    if (mode !== 'ff' && mode !== 'merge') throw new Error(t('core.invalidRef.ref', { ref: String(mode) }))
+    if (mode !== 'ff' && mode !== 'merge') throw failure('core.invalidRef.ref', { ref: String(mode) })
 
-    if ((await this.operationState()).kind !== 'none') throw new Error(t('core.operationPending'))
+    if ((await this.operationState()).kind !== 'none') throw failure('core.operationPending')
     const current = await this.headRef()
-    const origin = current ? current.replace(/^refs\/heads\//, '') : (await this.git(['rev-parse', 'HEAD'])).stdout.trim()
+    const origin = current ? shortBranch(current) : (await this.output(['rev-parse', 'HEAD'])).trim()
     // A volta passa a origem ao `checkout`: um HEAD adulterado com nome "-f" viraria opção e descartaria alterações.
     assertRef(origin, 'branch')
     const target = `refs/remotes/${ref}`
     // Destino explícito: num clone `--single-branch` só o FETCH_HEAD seria gravado. O `+` é só da ref de
     // rastreamento, como no refspec padrão do git; a origem é a ref completa.
     await this.git(['fetch', '--', remote, `+refs/heads/${branch}:${target}`])
-    const switched = current !== `refs/heads/${branch}`
+    const switched = current !== branchRef(branch)
     if (switched) {
       try {
-        await this.switchTo(['--no-overwrite-ignore', branch, '--'])
+        await this.switchTo(['--no-overwrite-ignore', branch, '--'], branchRef(branch), 'round-trip')
       } catch (error) {
         // Erro que não é recusa conhecida pode vir de um hook `post-checkout`, com a troca já feita.
-        if (error instanceof GitError && (await this.headRef()) === `refs/heads/${branch}`) await this.returnTo(origin, branch, error)
+        if (error instanceof GitError && (await this.headRef()) === branchRef(branch)) await this.returnTo(origin, branch, error)
         throw error
       }
     }
@@ -1176,7 +1316,7 @@ export class GitRepository implements RepoApi {
       // `--no-overwrite-ignore` só vale em avanço rápido; no merge quem protege é esta conferência. No Windows ela roda nos
       // dois: para o git de lá uma junção é pasta comum, e o arquivo novo do remoto seria gravado através dela, fora do
       // repositório.
-      if (mode === 'merge' || process.platform === 'win32') await this.assertNothingOverwritten(target)
+      if (mode === 'merge' || onWindows()) await this.assertNothingOverwritten(target)
       const how = mode === 'ff' ? ['--ff-only', '--no-overwrite-ignore'] : ['--no-edit', '--ff']
       // No merge, sem seguir pasta renomeada: o git moveria o arquivo novo do remoto para um caminho que a conferência
       // não olhou, por cima de um ignorado que estivesse lá.
@@ -1190,7 +1330,7 @@ export class GitRepository implements RepoApi {
       if (switched) await this.returnTo(origin, branch, refusal)
       throw refusal
     }
-    return { ok: true, message: mode === 'ff' ? t('core.pullDone') : t('core.mergeDone', { ref }), conflicts: [] }
+    return succeeded(mode === 'ff' ? t('core.pullDone') : t('core.mergeDone', { ref }))
   }
 
   /**
@@ -1199,31 +1339,20 @@ export class GitRepository implements RepoApi {
    * Custa 1 processo no caso comum e até 4 quando há suspeito no disco.
    */
   private async assertNothingOverwritten(target: string): Promise<void> {
-    const { stdout } = await this.git(['diff', '-z', '--name-only', '--no-renames', '--diff-filter=A', 'HEAD', target, '--'])
-    const added = stdout.split('\0').filter(Boolean)
+    const added = await this.addedPaths(['HEAD', target])
     const { found, links } = await this.entriesOnDisk(added)
     if (found.length === 0) return
     // Sem opção de exclusão, `--others` lista os não rastreados e os ignorados. `icase`: onde o disco não diferencia
     // maiúsculas, o `Segredo.env` ignorado é o arquivo que o `segredo.env` do remoto sobrescreveria.
-    const untracked = splitNul(
-      await this.gitInBatches(
-        ['--no-literal-pathspecs', 'ls-files', '-z', '--others', '--'],
-        found.map((path) => `:(icase,literal)${path}`)
-      )
-    )
+    const untracked = await this.listIgnoringCase(['--others'], found)
     const { loose, covered } = await this.looseLinks(links, untracked)
     if (untracked.length === 0 && loose.length === 0) return
     // Só conta o que o remoto mexeu desde a base: o que a local deixou de rastrear e o remoto não tocou fica como está.
-    const remoteChanges = splitNul(
-      await this.gitInBatches(
-        ['--literal-pathspecs', 'diff', '-z', '--name-only', '--no-renames', `HEAD...${target}`, '--'],
-        found
-      )
-    )
+    const remoteChanges = (await this.changedSinceBase(target, found)) ?? [...found, ...added]
     const changed = new Set(remoteChanges.flatMap(withParents))
-    const counting = new Set(found.filter((path) => changed.has(path)).map((path) => path.toLowerCase()))
+    const counting = lowerSet(found.filter((path) => changed.has(path)))
     const remote = this.addedByRemote(added, remoteChanges)
-    const linked = new Set(covered.map((path) => path.toLowerCase()))
+    const linked = lowerSet(covered)
     const blocked = [
       ...untracked.filter((file) => {
         const parents = withParents(file.toLowerCase())
@@ -1237,13 +1366,135 @@ export class GitRepository implements RepoApi {
     if (blocked.length > 0) throw overwriteRefusal([...new Set(blocked)].sort())
   }
 
+  /** Caminhos que o segundo lado de `revs` tem e o primeiro não; com `AD`, também os que só o primeiro tem. */
+  private async addedPaths(revs: string[], options: string[] = [], filter: 'A' | 'AD' = 'A'): Promise<string[]> {
+    const args = ['diff', ...options, ...ONLY_NAMES, `--diff-filter=${filter}`, ...revs, '--']
+    return nulFields(await this.output(args))
+  }
+
+  /**
+   * O que `target` mexeu, dentro de `paths`, desde a base comum com o HEAD; null quando há mais de uma base. O `diff`
+   * compara com uma só e pode dar por intocado um arquivo que o merge cria: aí quem chama trata tudo como mexido. Quem
+   * avisa é o próprio git; o anterior ao 2.28 não avisa (limite conhecido). O preço é recusar, com várias bases, também
+   * o que a local deixou de rastrear e o outro lado não tocou: erra para o lado que não perde arquivo.
+   */
+  private async changedSinceBase(target: string, paths: readonly string[]): Promise<string[] | null> {
+    const prefix = [LITERAL, 'diff', ...ONLY_NAMES, `HEAD...${target}`, '--']
+    const results = await this.gitInBatches(prefix, paths)
+    return results.some((r) => r.stderr.includes('multiple merge bases')) ? null : splitNul(results)
+  }
+
+  /**
+   * Antes de uma troca de branch ou de um merge, só no Windows: para o git de lá uma junção é pasta comum, e o arquivo
+   * novo de `target` seria gravado através dela, fora do repositório. Só recusa junção solta (ver `looseLinks`).
+   * No `round-trip` conta também o que a volta teria de recriar; no `merge`, só o que o outro lado mexeu desde a base.
+   * Custa 1 processo no caso comum.
+   */
+  private async assertNoLooseLinks(target: string, check: LinkCheck = 'switch'): Promise<void> {
+    if (!onWindows()) return
+    let written: string[]
+    let merged = check === 'merge' ? target : ''
+    try {
+      written = await this.addedPaths(['HEAD', target], [], check === 'round-trip' ? 'AD' : 'A')
+    } catch (error) {
+      if (!(error instanceof GitError)) throw error
+      merged = ''
+      try {
+        // HEAD sem commit: o índice faz de origem. Só nesse caso, porque com HEAD ele acusaria o que foi só tirado dele.
+        written = await this.addedPaths([target], ['--cached', '-R'])
+      } catch (failure) {
+        // Falhou com um commit de verdade: é a configuração do repositório, e seguir seria não conferir.
+        if (await this.isCommit(target)) throw failure
+        // `target` não é um commit, e quem dá a mensagem é o git. Antes, os palpites dele na troca.
+        if (check === 'merge' || check === 'tree') return
+        const name = shortBranch(target)
+        // Sem a branch, o git ainda pode ler o nome curto como tag ou sha.
+        if (name !== target) return this.assertNoLooseLinks(name, check)
+        // Com glob não é nome de branch, e o padrão abaixo casaria com refs alheias.
+        if (/[*?[\\]/.test(name)) return
+        // Sem local, `checkout nome` cria uma a partir da remota de mesmo nome. `**`, e não `*`: o remoto pode ter barra.
+        const stdout = await this.output(['for-each-ref', '--format=%(refname)', `refs/remotes/**/${name}`])
+        for (const ref of nonEmptyLines(stdout)) await this.assertNoLooseLinks(ref, check)
+        return
+      }
+    }
+    await this.assertNotThroughLink(written, merged)
+  }
+
+  /**
+   * Recusa por caminhos já conhecidos. Antes de um `git apply --3way` vale em todo sistema: ele grava através de um link
+   * que o índice não conhece, para fora do repositório (sem `--3way` o próprio git recusa). Fora do Windows basta o
+   * disco, sem processo: recusa o link por dentro do qual algum caminho passa. No lugar do próprio arquivo ele é trocado,
+   * e não seguido.
+   * As outras operações só chamam no Windows, onde só a junção solta recusa. Com `merged`, o outro lado de um merge, só
+   * conta o que ele mexeu desde a base.
+   */
+  private async assertNotThroughLink(paths: readonly string[], merged?: string): Promise<void> {
+    const { links } = await this.entriesOnDisk([...new Set(paths)])
+    let blocked: string[]
+    if (onWindows()) blocked = (await this.looseLinks(links, [])).loose
+    else {
+      const crossed = new Set(paths.flatMap((path) => withParents(path).slice(0, -1)))
+      blocked = links.filter((link) => crossed.has(link))
+    }
+    if (merged) {
+      // Sem link solto a lista é vazia e nenhum processo sai.
+      const changes = await this.changedSinceBase(merged, blocked)
+      if (changes) {
+        const changed = lowerSet(changes.flatMap(withParents))
+        blocked = blocked.filter((link) => changed.has(link.toLowerCase()))
+      }
+    }
+    if (blocked.length > 0) throw overwriteRefusal(blocked)
+  }
+
+  /**
+   * Antes de uma operação que repete ou desfaz commits, só no Windows: o que eles tocam não pode passar por junção solta.
+   * Conta toda mexida, não só arquivo novo, porque o conflito de modificar e apagar e o arquivo que nasce e morre nos
+   * passos também vão para o disco. Numa lista, o merge conta contra o primeiro pai, como no `-m 1`. Num intervalo, contra
+   * todos: o rebase que recria merges volta a árvores antigas que só essa diferença mostra (o preço é recusar a mais, e só
+   * com junção solta no caminho). Um processo.
+   */
+  private async assertLog(revs: string[], range = false): Promise<void> {
+    if (!onWindows()) return
+    const args = [...TOUCHED_ARGS, '-m', ...(range ? [] : ['--first-parent', '--no-walk'])]
+    const stdout = await this.output(args, { input: revs.join('\n') })
+    await this.assertNotThroughLink(nulFields(stdout))
+  }
+
+  /** Antes de repetir commits sobre `onto` (null: desde a raiz): a árvore do destino e o que eles tocam. */
+  private async assertReplay(onto: string | null, revs: string[], range?: boolean): Promise<void> {
+    if (onto) await this.assertNoLooseLinks(onto, 'tree')
+    await this.assertLog(revs, range)
+  }
+
+  /**
+   * Só no Windows: o `reset --hard`, o pedido e o que o autostash e o `stash` fazem por dentro, recria o que `commit` tem e
+   * o índice não, mesmo o que foi só tirado dele. Sem commit no HEAD ou com sha inválido não recusa: o git dá a
+   * mensagem. Outro erro (uma chave `diff.*` inválida no repositório) sobe: engolido, deixaria passar sem conferir.
+   */
+  private async assertReset(commit: string): Promise<void> {
+    if (!onWindows()) return
+    const paths = await this.addedPaths([commit], ['--cached', '-R']).catch(async (error) => {
+      if (await this.isCommit(commit)) throw error
+      return []
+    })
+    await this.assertNotThroughLink(paths)
+  }
+
+  /** Só no Windows: o caminho pedido pode ser pasta no commit, e o git grava tudo o que há dentro. Um processo. */
+  private async assertCheckout(sha: string, paths: readonly string[]): Promise<void> {
+    if (!onWindows()) return
+    await this.assertNotThroughLink(splitNul(await this.gitInBatches(['ls-tree', '-r', '-z', '--name-only', sha, '--'], paths)))
+  }
+
   /**
    * O que o remoto acrescenta desde a base, em minúsculas: os caminhos do primeiro diff (o que o remoto traz e a local
    * não tem) que o segundo diff também mostra como mexidos. A local que deixou de rastrear e o remoto não tocou fica
    * de fora. `ancestors` são esses caminhos e as pastas deles, para o teste de "dentro dele".
    */
   private addedByRemote(added: readonly string[], remoteChanges: readonly string[]): { names: Set<string>; ancestors: Set<string> } {
-    const changed = new Set(remoteChanges.map((path) => path.toLowerCase()))
+    const changed = lowerSet(remoteChanges)
     const names = new Set(added.map((path) => path.toLowerCase()).filter((path) => changed.has(path)))
     return { names, ancestors: new Set([...names].flatMap(withParents)) }
   }
@@ -1264,20 +1515,24 @@ export class GitRepository implements RepoApi {
    * moveu a pasta para outro disco. Um processo, e só se sobrar algum link para perguntar ao índice.
    */
   private async looseLinks(links: readonly string[], untracked: readonly string[]): Promise<{ loose: string[]; covered: string[] }> {
-    const listed = new Set(untracked.map((path) => path.toLowerCase()))
+    const listed = lowerSet(untracked)
     const candidates = links.filter((link) => !listed.has(link.toLowerCase()))
     if (candidates.length === 0) return { loose: [], covered: [] }
-    const tracked = splitNul(
-      await this.gitInBatches(
-        ['--no-literal-pathspecs', 'ls-files', '-z', '--'],
-        candidates.map((path) => `:(icase,literal)${path}`)
-      )
-    )
+    const tracked = await this.listIgnoringCase([], candidates)
     const indexed = new Set(tracked.flatMap((file) => withParents(file.toLowerCase())))
     return {
       loose: candidates.filter((link) => !indexed.has(link.toLowerCase())),
       covered: candidates.filter((link) => indexed.has(link.toLowerCase()))
     }
+  }
+
+  /** `ls-files` dos caminhos pedidos, sem diferenciar maiúsculas e sem que um nome vire padrão. */
+  private async listIgnoringCase(options: string[], paths: readonly string[]): Promise<string[]> {
+    const results = await this.gitInBatches(
+      ['--no-literal-pathspecs', 'ls-files', '-z', ...options, '--'],
+      paths.map((path) => `:(icase,literal)${path}`)
+    )
+    return splitNul(results)
   }
 
   /**
@@ -1325,6 +1580,7 @@ export class GitRepository implements RepoApi {
     assertRef(target, 'branch')
     const status = await this.status()
     if (!status.detached && status.branch === target) return
+    await this.assertNoLooseLinks(branchRef(target))
     await this.git(['checkout', target, '--'])
   }
 
@@ -1332,6 +1588,11 @@ export class GitRepository implements RepoApi {
     assertRef(name, 'branchName')
     if (startPoint) assertRef(startPoint)
     const start = startPoint ? [startPoint] : []
+    if (checkout && startPoint && onWindows()) {
+      // O `checkout -b` prefere a branch à tag de mesmo nome, e o `diff` prefere a tag.
+      const local = branchRef(startPoint)
+      await this.assertNoLooseLinks((await this.refExists(local)) ? local : startPoint, 'tree')
+    }
     if (checkout) await this.git(['checkout', '-b', name, ...start, '--'])
     else await this.git(['branch', name, ...start])
   }
@@ -1350,7 +1611,9 @@ export class GitRepository implements RepoApi {
   async deleteRemoteBranch(remote: string, name: string): Promise<void> {
     assertRef(remote)
     assertRef(name, 'branch')
-    await this.git(['push', '--delete', '--', remote, name])
+    // `heads/x`, e não o nome curto: com uma tag `x` no remoto ele é ambíguo, e sem a branch apagaria a tag. Também
+    // não `refs/heads/x`: com a ref completa o git dá por apagada uma branch que não existe, em vez de avisar.
+    await this.git(['push', '--delete', '--', remote, `heads/${name}`])
   }
 
   /** Cria uma tag; com mensagem, a tag é anotada. */
@@ -1385,26 +1648,37 @@ export class GitRepository implements RepoApi {
     }
   }
 
-  async merge(ref: string, target?: string, noFastForward = false): Promise<OperationResult> {
-    assertRef(ref)
-    if (target) await this.ensureOnBranch(target)
+  /**
+   * Operação que pode parar em conflito. A mensagem de sucesso só é montada depois de o git terminar.
+   */
+  private async runOperation(args: string[], message: () => string, options?: RunOptions): Promise<OperationResult> {
     try {
-      await this.git(['merge', '--no-edit', ...(noFastForward ? ['--no-ff'] : []), ref])
-      return { ok: true, message: t('core.mergeDone', { ref }), conflicts: [] }
+      await this.git(args, options)
+      return succeeded(message())
     } catch (error) {
       return this.conflictResult(error)
     }
   }
 
+  async merge(ref: string, target?: string, noFastForward = false): Promise<OperationResult> {
+    assertRef(ref)
+    if (target) await this.ensureOnBranch(target)
+    // Fora do `try`: a recusa não muda nada, e o `conflictResult` pagaria um `status` à toa. Limite conhecido: se a local
+    // renomeou uma pasta, o git pode levar o arquivo novo do outro lado para a pasta renomeada (merge.directoryRenames),
+    // caminho que a conferência não vê. Não desligamos porque mudaria o resultado do merge comum.
+    await this.assertReset('HEAD')
+    await this.assertNoLooseLinks(ref, 'merge')
+    return this.runOperation(['merge', '--no-edit', ...(noFastForward ? ['--no-ff'] : []), ref], () => t('core.mergeDone', { ref }))
+  }
+
   async rebase(branch: string, onto: string): Promise<OperationResult> {
     assertRef(branch, 'branch')
     assertRef(onto)
-    try {
-      await this.git(['rebase', onto, branch])
-      return { ok: true, message: t('core.rebaseDone', { branch, onto }), conflicts: [] }
-    } catch (error) {
-      return this.conflictResult(error)
-    }
+    await this.assertReset('HEAD')
+    await this.assertReplay(onto, [`${onto}..${branchRef(branch)}`], true)
+    // Recriando merges de uma branch que não é a atual, a árvore antiga pode ter o que ela tem e o HEAD não.
+    await this.assertNoLooseLinks(branchRef(branch), 'tree')
+    return this.runOperation(['rebase', onto, branch], () => t('core.rebaseDone', { branch, onto }))
   }
 
   // ------------------------------------------------------------ cherry-pick
@@ -1412,24 +1686,21 @@ export class GitRepository implements RepoApi {
   async branchCommits(source: string, target: string): Promise<BranchCommit[]> {
     assertRef(source)
     assertRef(target)
-    const { stdout } = await this.git([
+    const stdout = await this.output([
       'log',
       '--cherry-mark',
       '--right-only',
       '--no-merges',
       '--topo-order',
+      NO_DECORATE,
       `--format=%m%x1f${COMMIT_FORMAT}`,
       `${target}...${source}`,
       '--'
     ])
-    return stdout
-      .split(RS)
-      .map((r) => r.replace(/^\n/, ''))
-      .filter(Boolean)
-      .map((r) => {
-        const [mark, ...fields] = r.split(FS)
-        return { ...parseCommitFields(fields), alreadyApplied: mark === '=' }
-      })
+    return logRecords(stdout).map((r) => {
+      const [mark, ...fields] = r.split(FS)
+      return { ...parseCommitFields(fields), alreadyApplied: mark === '=' }
+    })
   }
 
   /**
@@ -1447,9 +1718,9 @@ export class GitRepository implements RepoApi {
    * recebida. Nada percorre o histórico do repositório.
    */
   private async orderCommits(shas: string[]): Promise<{ ordered: string[]; parents: Map<string, string[]> }> {
-    shas.forEach((s) => assertRef(s, 'commit'))
-    const { stdout } = await this.git(['rev-list', '--no-walk=sorted', '--parents', '--stdin', '--format=%ct', '--'], {
-      input: shas.map((s) => `${s}\n`).join('')
+    shas.forEach(assertCommit)
+    const stdout = await this.output(['rev-list', '--no-walk=sorted', '--parents', '--stdin', '--format=%ct', '--'], {
+      input: asLines(shas)
     })
     // Saída: "commit <sha> <pais...>" seguida de uma linha com a data, para cada commit.
     const parents = new Map<string, string[]>()
@@ -1468,8 +1739,7 @@ export class GitRepository implements RepoApi {
     dates.reverse()
 
     const MAX_TIED_GROUP = 20
-    const isAncestor = async (a: string, b: string) =>
-      (await this.git(['merge-base', '--is-ancestor', a, b], { okExitCodes: [0, 1] })).exitCode === 0
+    const isAncestor = (a: string, b: string) => this.exitsZero(['merge-base', '--is-ancestor', a, b])
     // Ordena o grupo empatado: pais antes dos filhos; sem relação, mantém a ordem em que vieram.
     const sortTied = async (group: string[]): Promise<string[]> => {
       const n = group.length
@@ -1538,9 +1808,10 @@ export class GitRepository implements RepoApi {
   }
 
   async cherryPickCommits(target: string, shas: string[], options: CherryPickOptions = {}): Promise<OperationResult> {
-    if (!shas.length) throw new Error(t('core.selectCommit'))
+    if (!shas.length) throw failure('core.selectCommit')
     const { ordered, parents } = await this.orderCommits(shas)
     await this.ensureOnBranch(target)
+    await this.assertLog(ordered)
     const hasMerge = ordered.some((s) => (parents.get(s)?.length ?? 0) > 1)
     const args = ['cherry-pick']
     if (options.recordOrigin) args.push('-x')
@@ -1548,9 +1819,9 @@ export class GitRepository implements RepoApi {
     if (hasMerge) args.push('-m', '1')
     try {
       // Os commits vão pela entrada padrão (`--stdin`), na ordem em que o cherry-pick os aplica: sem limite de tamanho.
-      await this.git([...args, '--stdin'], { input: ordered.map((s) => `${s}\n`).join('') })
+      await this.git([...args, '--stdin'], { input: asLines(ordered) })
       this.cherryTotal = 0
-      return { ok: true, message: t('core.commitsApplied', { count: ordered.length, target }), conflicts: [] }
+      return succeeded(t('core.commitsApplied', { count: ordered.length, target }))
     } catch (error) {
       const result = await this.conflictResult(error)
       // O total só vale depois que o git aceitou a sequência e parou nela: uma recusa (já há operação em andamento)
@@ -1561,8 +1832,10 @@ export class GitRepository implements RepoApi {
   }
 
   async cherryPickBranch(source: string, target: string, options: CherryPickOptions = {}): Promise<OperationResult> {
-    const commits = (await this.branchCommits(source, target)).filter((c) => !c.alreadyApplied)
-    if (!commits.length) return { ok: true, message: t('core.nothingToApply', { target, source }), conflicts: [] }
+    assertRef(target, 'branch')
+    // O alvo é sempre uma branch local: pela ref completa, uma tag de mesmo nome não entra na comparação.
+    const commits = (await this.branchCommits(source, branchRef(target))).filter((c) => !c.alreadyApplied)
+    if (!commits.length) return succeeded(t('core.nothingToApply', { target, source }))
     return this.cherryPickCommits(
       target,
       commits.map((c) => c.sha),
@@ -1576,34 +1849,38 @@ export class GitRepository implements RepoApi {
    * não há alterações pendentes. Os objetos vêm pelo fetch (ver `fetchFrom`).
    */
   async cherryPickFrom(sourceRoot: string, shas: string[], options: CherryPickOptions = {}): Promise<OperationResult> {
-    if (!shas.length) throw new Error(t('core.selectCommit'))
-    shas.forEach((s) => assertRef(s, 'commit'))
-    const unique = [...new Set(shas)]
-    const branch = await this.assertReadyForForeign()
-    await this.fetchFrom(sourceRoot, unique)
+    if (!shas.length) throw failure('core.selectCommit')
+    const { branch, unique } = await this.receiveFrom(sourceRoot, shas)
     return this.cherryPickCommits(branch, unique, options)
   }
 
   /** Traz arquivos de commits de outro repositório aberto para a branch atual (mesmas verificações de `cherryPickFrom`). */
   async cherryPickFilesFrom(sourceRoot: string, shas: string[], paths: string[], mode: FileApplyMode, options: PartialApplyOptions = {}): Promise<OperationResult> {
-    if (!shas.length) throw new Error(t('core.selectCommit'))
-    if (!paths.length) throw new Error(t('core.selectFile'))
-    shas.forEach((s) => assertRef(s, 'commit'))
-    const unique = [...new Set(shas)]
-    const branch = await this.assertReadyForForeign()
-    await this.fetchFrom(sourceRoot, unique)
+    if (!shas.length) throw failure('core.selectCommit')
+    if (!paths.length) throw failure('core.selectFile')
+    const { branch, unique } = await this.receiveFrom(sourceRoot, shas)
     return this.cherryPickFiles(branch, unique, paths, mode, options)
   }
 
   /** Traz linhas de um arquivo de um commit (ou de uma faixa de commits) de outro repositório aberto para a branch atual. */
   async cherryPickLinesFrom(sourceRoot: string, source: DiffSource, path: string, lines: LineKey[], options: PartialApplyOptions = {}): Promise<OperationResult> {
-    if (source.kind !== 'commit' && source.kind !== 'range') throw new Error(t('core.linesSourceInvalid'))
-    if (!lines.length) throw new Error(t('core.noLinesSelected'))
+    if (source.kind !== 'commit' && source.kind !== 'range') throw failure('core.linesSourceInvalid')
+    if (!lines.length) throw failure('core.noLinesSelected')
     const shas = source.kind === 'commit' ? [source.sha] : [source.from, source.to]
-    shas.forEach((s) => assertRef(s, 'commit'))
-    const branch = await this.assertReadyForForeign()
-    await this.fetchFrom(sourceRoot, [...new Set(shas)])
+    const { branch } = await this.receiveFrom(sourceRoot, shas)
     return this.cherryPickLines(branch, source, path, lines, options)
+  }
+
+  /**
+   * Valida os shas, confere o destino e só então busca os objetos na origem. Devolve a branch atual e os shas sem
+   * repetição.
+   */
+  private async receiveFrom(sourceRoot: string, shas: string[]): Promise<{ branch: string; unique: string[] }> {
+    shas.forEach(assertCommit)
+    const unique = [...new Set(shas)]
+    const branch = await this.assertReadyForForeign()
+    await this.fetchFrom(sourceRoot, unique)
+    return { branch, unique }
   }
 
   /**
@@ -1612,13 +1889,13 @@ export class GitRepository implements RepoApi {
    */
   private async assertReadyForForeign(): Promise<string> {
     const status = await this.status()
-    if (status.detached || !status.branch) throw new Error(t('multiRepo.targetDetached', { root: this.root }))
+    if (status.detached || !status.branch) throw failure('multiRepo.targetDetached', { root: this.root })
     // Antes das alterações: com uma operação em andamento, os conflitos também deixariam o destino "sujo".
     const op = await this.operationState()
-    if (op.kind !== 'none') throw new Error(t('multiRepo.targetBusy', { root: this.root }))
+    if (op.kind !== 'none') throw failure('multiRepo.targetBusy', { root: this.root })
     // Arquivos não rastreados não impedem o cherry-pick: só o que está (ou ficaria) misturado com os commits.
     if (status.staged.length || status.conflicted.length || status.unstaged.some((f) => !f.untracked)) {
-      throw new Error(t('multiRepo.targetDirty', { root: this.root }))
+      throw failure('multiRepo.targetDirty', { root: this.root })
     }
     return status.branch
   }
@@ -1647,9 +1924,9 @@ export class GitRepository implements RepoApi {
     try {
       await this.git(['fetch', '--no-tags', sourceRoot, `refs/*:${namespace}/*`])
     } finally {
-      const { stdout } = await this.git(['for-each-ref', '--format=%(refname)', namespace])
-      const refs = stdout.split('\n').filter(Boolean)
-      if (refs.length) await this.git(['update-ref', '--stdin'], { input: refs.map((r) => `delete ${r}\n`).join('') })
+      const stdout = await this.output(['for-each-ref', '--format=%(refname)', namespace])
+      const refs = nonEmptyLines(stdout)
+      if (refs.length) await this.git(['update-ref', '--stdin'], { input: asLines(refs.map((r) => `delete ${r}`)) })
     }
   }
 
@@ -1657,7 +1934,7 @@ export class GitRepository implements RepoApi {
     if (!options.commitMessage) return
     const status = await this.status()
     if (status.staged.length || status.conflicted.length) {
-      throw new Error(t('core.stagedChangesExist'))
+      throw failure('core.stagedChangesExist')
     }
   }
 
@@ -1668,8 +1945,8 @@ export class GitRepository implements RepoApi {
     mode: FileApplyMode,
     options: PartialApplyOptions = {}
   ): Promise<OperationResult> {
-    if (!shas.length) throw new Error(t('core.selectCommit'))
-    if (!paths.length) throw new Error(t('core.selectFile'))
+    if (!shas.length) throw failure('core.selectCommit')
+    if (!paths.length) throw failure('core.selectFile')
     const { ordered, parents } = await this.orderCommits(shas)
     await this.ensureOnBranch(target)
     await this.assertCanCommitAfter(options)
@@ -1677,19 +1954,26 @@ export class GitRepository implements RepoApi {
     if (mode === 'version') {
       const newest = ordered[ordered.length - 1]
       // Uma só consulta (`cat-file --batch-check`, uma linha por caminho) em vez de um processo por arquivo.
-      const { stdout: found } = await this.git(['cat-file', '--batch-check'], {
-        input: paths.map((p) => `${newest}:${p}\n`).join('')
+      const found = await this.output(['cat-file', '--batch-check'], {
+        input: asLines(paths.map((p) => `${newest}:${p}`))
       })
       const answers = found.split('\n')
       const present: string[] = []
       const removed: string[] = []
       paths.forEach((path, i) => ((answers[i] ?? '').endsWith(' missing') ? removed : present).push(path))
-      await this.gitPaths(['checkout', newest], present, true)
-      await this.gitPaths(['rm', '-q', '--ignore-unmatch'], removed, false)
+      await this.assertCheckout(newest, present)
+      await this.gitPaths([LITERAL, 'checkout', newest], present, true)
+      await this.gitPaths([LITERAL, 'rm', '-q', '--ignore-unmatch'], removed, false)
     } else {
+      // Todos os patches antes do primeiro `apply`: eles podem gravar caminhos que não foram pedidos (os de dentro de um
+      // que é pasta no commit), e a recusa tem de vir antes de qualquer gravação.
+      const patches: string[] = []
+      for (const sha of ordered) {
+        patches.push(await this.patchForPaths(parents.get(sha)?.[0] ?? (await this.emptyTree()), sha, paths))
+      }
+      await this.assertNotThroughLink(patches.flatMap((patch) => parseDiff(patch).map((file) => file.path)))
       for (const [i, sha] of ordered.entries()) {
-        const base = parents.get(sha)?.[0] ?? (await this.emptyTree())
-        const patch = await this.patchForPaths(base, sha, paths)
+        const patch = patches[i]
         if (!patch.trim()) continue
         try {
           await this.git(['apply', '--3way', '--whitespace=nowarn', '-'], { input: patch })
@@ -1703,13 +1987,14 @@ export class GitRepository implements RepoApi {
       }
     }
 
-    if (options.commitMessage) await this.commit(options.commitMessage)
     const key = mode === 'version' ? 'core.filesCopied' : 'core.filesApplied'
-    return {
-      ok: true,
-      message: `${t(key, { target })} ${options.commitMessage ? t('core.commitCreated') : t('core.leftStaged')}`,
-      conflicts: []
-    }
+    return this.commitOrLeaveStaged(() => t(key, { target }), options)
+  }
+
+  /** Fecha um cherry-pick parcial: cria o commit, se há mensagem, e diz o que ficou feito. */
+  private async commitOrLeaveStaged(summary: () => string, { commitMessage }: PartialApplyOptions): Promise<OperationResult> {
+    if (commitMessage) await this.commit(commitMessage)
+    return succeeded(`${summary()} ${t(commitMessage ? 'core.commitCreated' : 'core.leftStaged')}`)
   }
 
   async cherryPickLines(
@@ -1719,17 +2004,12 @@ export class GitRepository implements RepoApi {
     lines: LineKey[],
     options: PartialApplyOptions = {}
   ): Promise<OperationResult> {
-    if (source.kind !== 'commit' && source.kind !== 'range') throw new Error(t('core.linesSourceInvalid'))
+    if (source.kind !== 'commit' && source.kind !== 'range') throw failure('core.linesSourceInvalid')
     await this.ensureOnBranch(target)
     await this.assertCanCommitAfter(options)
     const result = await this.applyLines(source, path, lines, 'apply')
     if (!result.ok) return result
-    if (options.commitMessage) await this.commit(options.commitMessage)
-    return {
-      ok: true,
-      message: `${t('core.linesAppliedTo', { count: lines.length, target })} ${options.commitMessage ? t('core.commitCreated') : t('core.leftStaged')}`,
-      conflicts: []
-    }
+    return this.commitOrLeaveStaged(() => t('core.linesAppliedTo', { count: lines.length, target }), options)
   }
 
   // --------------------------------------------- conflitos e operações
@@ -1804,7 +2084,7 @@ export class GitRepository implements RepoApi {
 
   /** Arquivos em conflito no índice e os estágios de cada um (1 = ancestral, 2 = HEAD, 3 = que entra). */
   private async unmergedStages(): Promise<Map<string, Set<number>>> {
-    const { stdout } = await this.git(['ls-files', '-u', '-z'])
+    const stdout = await this.output(['ls-files', '-u', '-z'])
     const stages = new Map<string, Set<number>>()
     for (const entry of stdout.split('\0')) {
       // Formato de cada entrada: "<modo> <objeto> <estágio>\t<caminho>"
@@ -1843,7 +2123,7 @@ export class GitRepository implements RepoApi {
 
   async continueOperation(): Promise<OperationResult> {
     const [op, status] = await Promise.all([this.operationState(), this.status()])
-    if (status.conflicted.length) throw new Error(t('core.stillConflicts'))
+    if (status.conflicted.length) throw failure('core.stillConflicts')
     const commands: Record<string, string[]> = {
       'cherry-pick': ['cherry-pick', '--continue'],
       revert: ['revert', '--continue'],
@@ -1851,24 +2131,14 @@ export class GitRepository implements RepoApi {
       merge: ['commit', '--no-edit']
     }
     const command = commands[op.kind]
-    if (!command) throw new Error(t('core.noOperation'))
-    try {
-      await this.git(command)
-      return { ok: true, message: t('core.operationDone'), conflicts: [] }
-    } catch (error) {
-      return this.conflictResult(error)
-    }
+    if (!command) throw failure('core.noOperation')
+    return this.runOperation(command, () => t('core.operationDone'))
   }
 
   async skipOperation(): Promise<OperationResult> {
     const op = await this.operationState()
-    if (op.kind === 'none' || op.kind === 'merge') throw new Error(t('core.cannotSkip'))
-    try {
-      await this.git([op.kind, '--skip'])
-      return { ok: true, message: t('core.commitSkipped'), conflicts: [] }
-    } catch (error) {
-      return this.conflictResult(error)
-    }
+    if (op.kind === 'none' || op.kind === 'merge') throw failure('core.cannotSkip')
+    return this.runOperation([op.kind, '--skip'], () => t('core.commitSkipped'))
   }
 
   async abortOperation(): Promise<void> {
@@ -1880,7 +2150,7 @@ export class GitRepository implements RepoApi {
         await this.gitPaths(['checkout', 'HEAD'], status.conflicted.map((f) => f.path), true)
         return
       }
-      throw new Error(t('core.noOperation'))
+      throw failure('core.noOperation')
     }
     await this.git([op.kind, '--abort'])
   }
@@ -1890,16 +2160,13 @@ export class GitRepository implements RepoApi {
   async revertCommit(sha: string): Promise<OperationResult> {
     const { parents } = await this.orderCommits([sha])
     const isMerge = ([...parents.values()][0]?.length ?? 0) > 1
-    try {
-      await this.git(['revert', '--no-edit', ...(isMerge ? ['-m', '1'] : []), sha])
-      return { ok: true, message: t('core.reverted', { sha: sha.slice(0, 8) }), conflicts: [] }
-    } catch (error) {
-      return this.conflictResult(error)
-    }
+    await this.assertLog([sha])
+    return this.runOperation(['revert', '--no-edit', ...(isMerge ? ['-m', '1'] : []), sha], () => t('core.reverted', { sha: sha.slice(0, 8) }))
   }
 
   async resetTo(sha: string, mode: 'soft' | 'mixed' | 'hard'): Promise<void> {
-    assertRef(sha, 'commit')
+    assertCommit(sha)
+    if (mode === 'hard') await this.assertReset(sha)
     await this.git(['reset', `--${mode}`, sha, '--'])
   }
 
@@ -1911,17 +2178,38 @@ export class GitRepository implements RepoApi {
   }
 
   async pull(): Promise<OperationResult> {
-    try {
-      await this.git(['pull', '--no-edit'])
-      return { ok: true, message: t('core.pullDone'), conflicts: [] }
-    } catch (error) {
-      return this.conflictResult(error)
+    if (onWindows()) {
+      // O `pull` abaixo busca outra vez, porque refazer à mão o merge ou o rebase dele divergiria da configuração do
+      // usuário. Limite: o que o servidor publicar entre as duas buscas não é conferido.
+      try {
+        // `--no-all`: com `fetch.all`, o `FETCH_HEAD` começaria por outro remoto.
+        await this.git(['fetch', '--no-all'])
+      } catch (error) {
+        return this.conflictResult(error)
+      }
+      // O autostash vale nos dois modos. No rebase vale a árvore inteira do destino mais os commits locais repetidos; no
+      // merge, só o que o outro lado mexeu. Qual dos dois é só se pergunta quando há suspeito.
+      await this.assertReset('HEAD')
+      try {
+        await this.assertReplay('FETCH_HEAD', ['FETCH_HEAD..HEAD'], true)
+      } catch (error) {
+        const branch = shortBranch((await this.headRef()) ?? '')
+        const config = await this.output(['config', '--get-regexp', 'rebase$'], ONE_IS_NO)
+        // O `true` do fim só sobra como valor na chave escrita sem valor, que é verdadeira.
+        const values = new Map(nonEmptyLines(config).map((line) => `${line} true`.split(' ') as [string, string]))
+        // A chave da branch vence a geral, e o último valor lido é o que vale.
+        const rebase = values.get(`branch.${branch}.rebase`) ?? values.get('pull.rebase') ?? ''
+        // As formas de falso do git; vazio e sem chave também são merge.
+        if (!/^(false|no|off|0)?$/i.test(rebase)) throw error
+        await this.assertNoLooseLinks('FETCH_HEAD', 'merge')
+      }
     }
+    return this.runOperation(['pull', '--no-edit'], () => t('core.pullDone'))
   }
 
   /** Remotes configurados, com a URL de buscar e a de enviar (que pode ser diferente). */
   async remotes(): Promise<RemoteInfo[]> {
-    const { stdout } = await this.git(['remote', '-v'])
+    const stdout = await this.output(['remote', '-v'])
     const byName = new Map<string, RemoteInfo>()
     for (const line of stdout.split('\n')) {
       const match = /^(\S+)\t(.*) \((fetch|push)\)$/.exec(line)
@@ -1935,7 +2223,9 @@ export class GitRepository implements RepoApi {
     }
     // Quais remotes têm URL de envio própria (sem ela, o git mostra a URL de baixar como a de enviar).
     const custom = new Set<string>()
-    const configured = await this.git(['config', '--get-regexp', '^remote\\..*\\.pushurl$']).catch(() => ({ stdout: '' }))
+    // A `url`, que todo remoto tem, entra na consulta só para ela sair com 0 quando não há `pushurl`: sair com 1 conta
+    // como comando com erro no roteiro de ponta a ponta. O código 1 fica aceito para o repositório sem remoto.
+    const configured = await this.git(['config', '--get-regexp', '^remote\\..*\\.(push)?url$'], ONE_IS_NO).catch(() => ({ stdout: '' }))
     for (const line of configured.stdout.split('\n')) {
       const key = /^remote\.(.+)\.pushurl\s/i.exec(line)
       if (key) custom.add(key[1])
@@ -1952,22 +2242,32 @@ export class GitRepository implements RepoApi {
    * também uma URL de envio, para o push continuar indo para ela.
    */
   async addRemoteUrl(name: string, url: string): Promise<void> {
-    const clean = checkRemote(name, url)
-    const remote = (await this.remotes()).find((r) => r.name === clean.name)
-    if (!remote) throw new Error(t('remotes.notFound', { name: clean.name }))
-    if (remote.pushUrls.includes(clean.url)) throw new Error(t('remotes.urlExists', { url: clean.url }))
+    const { clean, remote } = await this.findRemote(name, url)
+    if (remote.pushUrls.includes(clean.url)) throw failure('remotes.urlExists', { url: clean.url })
     // O git não faz isso sozinho: a primeira URL de envio acrescentada passaria a ser a única, e o push deixaria de ir para a de baixar.
-    if (!remote.customPush) await this.git(['remote', 'set-url', '--add', '--push', '--', clean.name, remote.fetchUrl])
-    await this.git(['remote', 'set-url', '--add', '--push', '--', clean.name, clean.url])
+    if (!remote.customPush) await this.changePushUrl('--add', clean.name, remote.fetchUrl)
+    await this.changePushUrl('--add', clean.name, clean.url)
   }
 
   /** Tira uma URL de envio do remote. Quando sobra só a de baixar, o remote volta ao comportamento padrão. */
   async removeRemoteUrl(name: string, url: string): Promise<void> {
+    const { clean, remote } = await this.findRemote(name, url)
+    if (!remote.customPush || !remote.pushUrls.includes(clean.url)) throw failure('remotes.urlMissing', { url: clean.url })
+    // O `--delete` lê a URL como expressão regular estendida e sem âncora: sem escapar e ancorar, `C:\...` não casa e
+    // uma URL levaria junto as que começam por ela.
+    await this.changePushUrl('--delete', clean.name, `^${clean.url.replace(/[\\^$.*+?()[\]{}|]/g, '\\$&')}$`)
+  }
+
+  /** O remote configurado com este nome; `clean` é o nome e a URL já validados. */
+  private async findRemote(name: string, url: string): Promise<{ clean: { name: string; url: string }; remote: RemoteInfo }> {
     const clean = checkRemote(name, url)
     const remote = (await this.remotes()).find((r) => r.name === clean.name)
-    if (!remote) throw new Error(t('remotes.notFound', { name: clean.name }))
-    if (!remote.customPush || !remote.pushUrls.includes(clean.url)) throw new Error(t('remotes.urlMissing', { url: clean.url }))
-    await this.git(['remote', 'set-url', '--delete', '--push', '--', clean.name, clean.url])
+    if (!remote) throw failure('remotes.notFound', { name: clean.name })
+    return { clean, remote }
+  }
+
+  private async changePushUrl(change: '--add' | '--delete', name: string, url: string): Promise<void> {
+    await this.git(['remote', 'set-url', change, '--push', '--', name, url])
   }
 
   async addRemote(name: string, url: string, fetchNow = false): Promise<string> {
@@ -1999,24 +2299,33 @@ export class GitRepository implements RepoApi {
     const flags = options.force === 'force' ? ['--force'] : options.force === 'lease' ? ['--force-with-lease'] : []
     const current = await this.status()
     const branch = options.branch ?? current.branch
-    if (!branch) throw new Error(t('core.pushNeedsBranch'))
+    if (!branch) throw failure('core.pushNeedsBranch')
     assertRef(branch, 'branch')
-    const info = options.branch ? (await this.branches()).find((b) => !b.remote && b.name === branch) : undefined
-    if (options.branch && !info) throw new Error(t('core.pushNeedsBranch'))
+    const branches = options.branch ? await this.branches() : []
+    const info = branches.find((b) => !b.remote && b.name === branch)
+    if (options.branch && !info) throw failure('core.pushNeedsBranch')
     const upstream = options.branch ? (info?.upstream ?? null) : current.upstream
+    // Ref completa: com uma tag de mesmo nome, aqui ou no remoto, o nome curto é ambíguo e o git recusa o envio.
+    const source = info?.fullRef ?? branchRef(branch)
     let args: string[]
     if (remote) {
-      args = ['push', '-u', ...flags, '--', checkRemote(remote, 'x').name, branch]
+      args = ['push', '-u', ...flags, '--', checkRemote(remote, 'x').name, source]
     } else if (!upstream) {
-      const { stdout } = await this.git(['remote'])
-      const remotes = stdout.split('\n').filter(Boolean)
-      if (!remotes.length) throw new Error(t('core.noRemotes'))
+      const stdout = await this.output(['remote'])
+      const remotes = nonEmptyLines(stdout)
+      if (!remotes.length) throw failure('core.noRemotes')
       const first = remotes.includes('origin') ? 'origin' : remotes[0]
-      args = ['push', '-u', ...flags, first, branch]
+      args = ['push', '-u', ...flags, '--', first, source]
     } else if (options.branch) {
       // Outra branch que não a atual: o `git push` sem argumentos só serve para a atual.
-      const slash = upstream.indexOf('/')
-      args = ['push', ...flags, '--', upstream.slice(0, slash), `${branch}:${upstream.slice(slash + 1)}`]
+      // A remota lida já diz o remoto e a branch de lá, mesmo quando o nome dela não é `<remoto>/<branch>`.
+      const tracked = branches.find((b) => b.remote && b.name === upstream)
+      const parts = tracked?.remote
+        ? { remote: tracked.remote, branch: tracked.fullRef.slice(`refs/remotes/${tracked.remote}/`.length) }
+        : await this.splitRemote(upstream)
+      // Upstream sem remoto (outra branch local): não há para onde enviar.
+      if (!parts) throw failure('core.invalidRef.ref', { ref: upstream })
+      args = ['push', ...flags, '--', parts.remote, `${source}:refs/heads/${parts.branch}`]
     } else {
       args = ['push', ...flags]
     }
@@ -2027,16 +2336,15 @@ export class GitRepository implements RepoApi {
   // ------------------------------------------------------------------- stash
 
   async stash(message?: string): Promise<void> {
+    await this.assertReset('HEAD')
     await this.git(['stash', 'push', '--include-untracked', ...(message ? ['-m', message] : [])])
   }
 
   async stashApply(index: number, pop = false): Promise<OperationResult> {
-    try {
-      await this.git(['stash', pop ? 'pop' : 'apply', `stash@{${Number(index)}}`])
-      return { ok: true, message: pop ? t('core.stashPopped') : t('core.stashApplied'), conflicts: [] }
-    } catch (error) {
-      return this.conflictResult(error)
-    }
+    const stash = `stash@{${Number(index)}}`
+    // O terceiro pai guarda os não rastreados e pode não existir. O commit do índice não vai para o disco.
+    await this.assertLog([stash, `${stash}^3`])
+    return this.runOperation(['stash', pop ? 'pop' : 'apply', stash], () => (pop ? t('core.stashPopped') : t('core.stashApplied')))
   }
 
   async stashDrop(index: number): Promise<void> {
@@ -2061,7 +2369,7 @@ export class GitRepository implements RepoApi {
     const tooLarge = info?.isFile() === true && info.size > EDITABLE_MAX_BYTES
     const buffer = info?.isFile() === true && !tooLarge ? await readRegularFile(full).catch(() => null) : null
     const working = buffer ? buffer.toString('utf8') : null
-    const binary = !!buffer?.subarray(0, 8000).includes(0) || [base, ours, theirs].some((t) => t?.includes('\0'))
+    const binary = (!!buffer && isBinary(buffer)) || [base, ours, theirs].some((t) => t?.includes('\0'))
     return { path, base, ours, theirs, working, binary, tooLarge }
   }
 
@@ -2077,7 +2385,7 @@ export class GitRepository implements RepoApi {
   async compare(from: string, to: string, sinceMergeBase = false): Promise<Comparison> {
     assertRef(from)
     assertRef(to)
-    const { stdout: mb, exitCode } = await this.git(['merge-base', from, to], { okExitCodes: [0, 1] })
+    const { stdout: mb, exitCode } = await this.git(['merge-base', from, to], ONE_IS_NO)
     const mergeBase = exitCode === 0 ? mb.trim() : null
     const [onlyFrom, onlyTo, files] = await Promise.all([
       this.log({ ref: `${to}..${from}`, limit: 300 }),
@@ -2090,25 +2398,26 @@ export class GitRepository implements RepoApi {
   // ---------------------------------------------- arquivos, blame e histórico
 
   async listFiles(): Promise<string[]> {
-    const { stdout } = await this.git(['ls-files', '-z'])
-    return stdout.split('\0').filter(Boolean)
+    const stdout = await this.output(['ls-files', '-z'])
+    return nulFields(stdout)
   }
 
   async readFile(path: string): Promise<FileContent> {
     const full = await resolveInsideReal(this.root, path)
     const info = await lstat(full)
-    if (!info.isFile()) throw new Error(t('core.notAFile', { path }))
-    if (info.size > EDITABLE_MAX_BYTES) return { path, content: null, binary: false, tooLarge: true, size: info.size }
+    if (!info.isFile()) throw failure('core.notAFile', { path })
+    const file: FileContent = { path, content: null, binary: false, tooLarge: false, size: info.size }
+    if (info.size > EDITABLE_MAX_BYTES) return { ...file, tooLarge: true }
     const buffer = await readRegularFile(full)
-    if (buffer.subarray(0, 8000).includes(0)) return { path, content: null, binary: true, tooLarge: false, size: info.size }
-    return { path, content: buffer.toString('utf8'), binary: false, tooLarge: false, size: info.size }
+    if (isBinary(buffer)) return { ...file, binary: true }
+    return { ...file, content: buffer.toString('utf8') }
   }
 
   async writeFile(path: string, content: string): Promise<void> {
     const full = await resolveInsideReal(this.root, path)
     // Só reescreve arquivos que já existem: o editor embutido não cria arquivos nem segue atalhos para fora da pasta.
     const info = await lstat(full)
-    if (!info.isFile()) throw new Error(t('core.notAFile', { path }))
+    if (!info.isFile()) throw failure('core.notAFile', { path })
     await writeFile(full, content, 'utf8')
   }
 
@@ -2123,13 +2432,13 @@ export class GitRepository implements RepoApi {
     const scope = analyticsScope(options)
     const limit = analyticsLimit(options)
     if (scope === 'head') {
-      const { stdout, exitCode } = await this.git(['rev-parse', '--verify', '--quiet', 'HEAD'], { okExitCodes: [0, 1] })
+      const { stdout, exitCode } = await this.git(VERIFY_HEAD, ONE_IS_NO)
       const sha = exitCode === 0 ? stdout.trim() : ''
       return { key: analyticsHash(['head', String(limit), sha]), hasHead: sha !== '' }
     }
     // `show-ref --head` lista HEAD (com o sha) quando ele resolve, e todas as refs numa só leitura. Sai 1,
     // sem nada na saída, quando não há ref alguma; isso não é erro.
-    const { stdout } = await this.git(['show-ref', '--head'], { okExitCodes: [0, 1] })
+    const stdout = await this.output(['show-ref', '--head'], ONE_IS_NO)
     let headSha = ''
     const refs: string[] = []
     for (const line of stdout.split('\n')) {
@@ -2156,16 +2465,14 @@ export class GitRepository implements RepoApi {
     const generatedAt = Date.now()
     const hasHead = known
       ? known.hasHead
-      : (await this.git(['rev-parse', '--verify', '--quiet', 'HEAD'], { okExitCodes: [0, 1] })).exitCode === 0
-    const args = ['log', '--no-renames', '--numstat', `--format=${ANALYTICS_FORMAT}`, '--date-order', `-n${limit + 1}`]
-    if (scope === 'all') {
-      args.push('--branches', '--remotes', '--tags')
-      if (hasHead) args.push('HEAD')
-    } else if (hasHead) args.push('HEAD')
+      : await this.exitsZero(VERIFY_HEAD)
+    const args = ['log', NO_DECORATE, '--no-renames', '--numstat', `--format=${ANALYTICS_FORMAT}`, '--date-order', `-n${limit + 1}`]
+    if (scope === 'all') args.push(...allRefs(hasHead))
+    else if (hasHead) args.push('HEAD')
     else return { scope, commits: [], paths: [], truncated: false, tree: [], generatedAt }
     args.push('--')
     // Dashboards leem milhares de commits e não têm pressa: prioridade baixa deixa a fila para a interface.
-    const { stdout } = await this.git(args, { priority: 'low' })
+    const stdout = await this.output(args, { priority: 'low' })
     const records = stdout.split(RS).filter((r) => r.trim())
     const truncated = records.length > limit
     const pathIndex = new Map<string, number>()
@@ -2220,7 +2527,7 @@ export class GitRepository implements RepoApi {
 
   /** Arquivos da versão atual com o tamanho em bytes (não segue submódulos). */
   private async treeSizes(): Promise<{ path: string; size: number }[]> {
-    const { stdout } = await this.git(['ls-tree', '-r', '-l', '-z', 'HEAD'])
+    const stdout = await this.output(['ls-tree', '-r', '-l', '-z', 'HEAD'])
     const out: { path: string; size: number }[] = []
     for (const entry of stdout.split('\0')) {
       const m = /^\d+ blob [0-9a-f]+\s+(\d+)\t(.+)$/s.exec(entry)
@@ -2232,14 +2539,15 @@ export class GitRepository implements RepoApi {
 
   async blame(path: string, rev?: string): Promise<BlameResult> {
     if (rev) assertRef(rev)
-    const { stdout } = await this.git(['blame', '--porcelain', ...(rev ? [rev] : []), '--', path])
+    const stdout = await this.output(['blame', '--porcelain', ...(rev ? [rev] : []), '--', path])
     return parseBlame(path, stdout)
   }
 
   async fileHistory(path: string, limit = 300): Promise<FileHistoryEntry[]> {
-    const { stdout } = await this.git([
+    const stdout = await this.output([
       'log',
       '--follow',
+      NO_DECORATE,
       `-n${limit}`,
       `--format=%x1e${COMMIT_FORMAT.replace('%x1e', '')}`,
       '--name-only',
@@ -2247,12 +2555,12 @@ export class GitRepository implements RepoApi {
       path
     ])
     // Linhas adicionadas/removidas no arquivo em cada commit (o --follow acompanha renomeações).
-    const { stdout: numstat } = await this.git(['log', '--follow', `-n${limit}`, '--format=%x1e%H', '--numstat', '--', path])
+    const numstat = await this.output(['log', '--follow', `-n${limit}`, '--format=%x1e%H', '--numstat', '--', path])
     const stats = new Map<string, LineStats>()
     for (const record of numstat.split(RS)) {
       const [sha, ...lines] = record.trim().split('\n')
       const m = lines.map((l) => /^(-|\d+)\t(-|\d+)\t/.exec(l)).find(Boolean)
-      if (sha && m) stats.set(sha, m[1] === '-' ? { binary: true } : { additions: Number(m[1]), deletions: Number(m[2]) })
+      if (sha && m) stats.set(sha, lineStats(m[1], m[2]))
     }
     const entries: FileHistoryEntry[] = []
     let currentPath = path
@@ -2274,8 +2582,9 @@ export class GitRepository implements RepoApi {
 
   /** Volta um arquivo para a versão que ele tinha num commit (fica no stage). */
   async restoreFile(sha: string, path: string): Promise<void> {
-    assertRef(sha, 'commit')
-    await this.git(['checkout', sha, '--', path])
+    assertCommit(sha)
+    await this.assertCheckout(sha, [path])
+    await this.git([LITERAL, 'checkout', sha, '--', path])
   }
 
   /**
@@ -2292,75 +2601,73 @@ export class GitRepository implements RepoApi {
     oldPath?: string,
     overwrite = false
   ): Promise<'restored' | 'dirty'> {
-    assertRef(sha, 'commit')
+    assertCommit(sha)
     // Tudo é validado antes do primeiro processo git: o caminho vem da interface e vira pathspec.
     const paths = [path, ...(oldPath === undefined ? [] : [oldPath])]
     for (const p of paths) await this.assertPathInside(p)
     const rev = which === 'this' ? sha : `${sha}^`
     const target = which === 'before' ? (oldPath ?? path) : path
 
-    // `--literal-pathspecs`: um arquivo chamado `*.txt` ou `:(top)x` é só um nome, nunca um padrão do git.
-    const literal = ['--literal-pathspecs']
     let exists: boolean
     try {
-      exists = (await this.git([...literal, 'ls-tree', '-z', '--name-only', rev, '--', target])).stdout !== ''
+      exists = (await this.output([LITERAL, 'ls-tree', '-z', '--name-only', rev, '--', target])) !== ''
     } catch (error) {
       // sha inválido e commit raiz dão o mesmo erro no `ls-tree`; só no segundo caso o sha em si é válido.
-      if (which === 'before' && (await this.git(['rev-parse', '--verify', '--quiet', `${sha}^{commit}`], { okExitCodes: [0, 1] })).exitCode === 0)
-        throw new Error(t('core.rootCommitNoParent'))
+      if (which === 'before' && await this.isCommit(sha))
+        throw failure('core.rootCommitNoParent')
       throw error
     }
 
     if (!overwrite) {
       // Renomeado, no "before": o nome antigo vai ser recriado e o novo continua lá; alteração em qualquer um conta.
       const local = target === path ? [target] : [target, path]
-      const { stdout } = await this.git([...literal, 'status', '--porcelain=v1', '-z', '--', ...local])
+      const stdout = await this.output([LITERAL, 'status', '--porcelain=v1', '-z', '--', ...local])
       if (stdout !== '') return 'dirty'
     }
 
-    if (exists) await this.git([...literal, 'restore', `--source=${rev}`, '--staged', '--worktree', '--', target])
-    else await this.git([...literal, 'rm', '-f', '-q', '--ignore-unmatch', '--', target])
+    if (exists) await this.git([LITERAL, 'restore', `--source=${rev}`, '--staged', '--worktree', '--', target])
+    else await this.git([LITERAL, 'rm', '-f', '-q', '--ignore-unmatch', '--', target])
     return 'restored'
   }
 
   /** Caminho relativo, dentro do repositório (inclusive pela pasta-mãe real) e que não é a própria raiz. */
   private async assertPathInside(p: string): Promise<void> {
-    if (!p || p.includes('\0') || isAbsolute(p)) throw new Error(t('main.outsideRepository'))
+    if (!p || p.includes('\0') || isAbsolute(p)) throw failure('main.outsideRepository')
     // Raiz (`.`) viraria um pathspec que restaura o repositório inteiro.
-    if ((await resolveInsideParent(this.root, p)) === resolve(this.root)) throw new Error(t('main.outsideRepository'))
+    if ((await resolveInsideParent(this.root, p)) === resolve(this.root)) throw failure('main.outsideRepository')
   }
 
   // ------------------------------------------------------ rebase interativo
 
   async rebasePlan(fromSha: string): Promise<RebasePlan> {
-    assertRef(fromSha, 'commit')
+    assertCommit(fromSha)
     const status = await this.status()
-    if (!status.branch) throw new Error(t('core.rebaseNeedsBranch'))
-    const { exitCode } = await this.git(['merge-base', '--is-ancestor', fromSha, 'HEAD'], { okExitCodes: [0, 1] })
-    if (exitCode !== 0) throw new Error(t('core.commitNotInBranch', { sha: fromSha.slice(0, 8), branch: status.branch }))
-    const { stdout } = await this.git(['rev-list', '--parents', '-n1', fromSha, '--'])
+    if (!status.branch) throw failure('core.rebaseNeedsBranch')
+    const inBranch = await this.exitsZero(['merge-base', '--is-ancestor', fromSha, 'HEAD'])
+    if (!inBranch) throw failure('core.commitNotInBranch', { sha: fromSha.slice(0, 8), branch: status.branch })
+    const stdout = await this.output(['rev-list', '--parents', '-n1', fromSha, '--'])
     const base = stdout.trim().split(' ')[1] ?? null
     const range = base ? `${base}..HEAD` : 'HEAD'
-    const { stdout: merges } = await this.git(['rev-list', '--merges', '--count', range, '--'])
+    const merges = await this.output(['rev-list', '--merges', '--count', range, '--'])
     const commits = (await this.log({ ref: range, limit: 1000 })).filter((c) => c.parents.length <= 1).reverse()
     return { base, commits, hasMerges: Number(merges.trim()) > 0 }
   }
 
   async interactiveRebase(base: string | null, steps: RebaseStep[]): Promise<OperationResult> {
-    if (base) assertRef(base, 'commit')
-    if (!steps.length) throw new Error(t('core.nothingToRewrite'))
+    if (base) assertCommit(base)
+    if (!steps.length) throw failure('core.nothingToRewrite')
     const first = steps.find((s) => s.action !== 'drop')
     if (first && (first.action === 'squash' || first.action === 'fixup')) {
-      throw new Error(t('core.firstCannotSquash'))
+      throw failure('core.firstCannotSquash')
     }
-    const { stdout: dirPath } = await this.git(['rev-parse', '--git-path', 'gittools-rebase'])
+    const dirPath = await this.output(['rev-parse', '--git-path', 'gittools-rebase'])
     const dir = resolve(this.root, dirPath.trim())
     await rm(dir, { recursive: true, force: true })
     await mkdir(dir, { recursive: true })
 
     const todo: string[] = []
     for (const [i, step] of steps.entries()) {
-      assertRef(step.sha, 'commit')
+      assertCommit(step.sha)
       const amend = async () => {
         const file = join(dir, `msg-${i}.txt`)
         await writeFile(file, step.message!, 'utf8')
@@ -2376,13 +2683,10 @@ export class GitRepository implements RepoApi {
     }
     const todoFile = join(dir, 'todo.txt')
     await writeFile(todoFile, todo.join('\n') + '\n', 'utf8')
-    try {
-      await this.git(['rebase', '-i', '--autostash', base ?? '--root'], {
-        env: { GIT_SEQUENCE_EDITOR: `cp ${shellQuote(todoFile)}` }
-      })
-      return { ok: true, message: t('core.historyRewritten'), conflicts: [] }
-    } catch (error) {
-      return this.conflictResult(error)
-    }
+    await this.assertReset('HEAD')
+    await this.assertReplay(base, steps.map((s) => s.sha))
+    return this.runOperation(['rebase', '-i', '--autostash', base ?? '--root'], () => t('core.historyRewritten'), {
+      env: { GIT_SEQUENCE_EDITOR: `cp ${shellQuote(todoFile)}` }
+    })
   }
 }
