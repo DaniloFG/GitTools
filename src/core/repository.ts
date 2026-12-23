@@ -384,7 +384,7 @@ const BRANCH_FORMAT = [
   '%(refname)',
   '%(refname:short)',
   '%(objectname)',
-  '%(upstream:short)',
+  '%(upstream)',
   '%(upstream:track,nobracket)',
   '%(HEAD)',
   '%(committerdate:unix)',
@@ -395,21 +395,44 @@ const BRANCH_FORMAT = [
 const SLASHED_REMOTE_REF = /^refs\/remotes\/[^/\x1f\n]*\/[^/\x1f\n]*\//m
 const NO_REMOTE_NAMES: ReadonlySet<string> = new Set()
 
+/** A ref sem o prefixo de branch local ou remota. */
+const branchName = (fullRef: string) => fullRef.replace(/^refs\/(heads|remotes)\//, '')
+
+/**
+ * Nome de cada branch, por `fullRef`: a ref sem o prefixo, que é o que o `%D` do log traz. O `%(refname:short)` vira
+ * `heads/x` quando há uma tag `x`, e a etiqueta não achava a branch. Exceção: com local e remota de mesmo nome
+ * (`origin/x`), as duas ficam com o curto do git, para os nomes continuarem únicos.
+ */
+function branchNames(rows: readonly string[][]): Map<string, string> {
+  const locals = new Set<string>()
+  for (const [fullRef] of rows) if (fullRef.startsWith('refs/heads/')) locals.add(branchName(fullRef))
+  const shared = new Set<string>()
+  for (const [fullRef] of rows) if (fullRef.startsWith('refs/remotes/') && locals.has(branchName(fullRef))) shared.add(branchName(fullRef))
+  return new Map(rows.map(([fullRef, short]) => [fullRef, shared.has(branchName(fullRef)) ? short : branchName(fullRef)]))
+}
+
 function parseBranches(stdout: string, remoteNames: ReadonlySet<string>): BranchInfo[] {
+  const rows = stdout
+    .split('\n')
+    .filter(Boolean)
+    .map((line) => line.split(FS))
+    .filter(([fullRef]) => !fullRef.endsWith('/HEAD'))
+  const names = branchNames(rows)
   const branches: BranchInfo[] = []
-  for (const line of stdout.split('\n')) {
-    if (!line) continue
-    const [fullRef, name, sha, upstream, track, head, date, subject] = line.split(FS)
-    if (fullRef.endsWith('/HEAD')) continue
+  for (const [fullRef, short, sha, upstream, track, head, date, subject] of rows) {
+    const name = names.get(fullRef) ?? short
     const remote = fullRef.startsWith('refs/remotes/')
       ? (splitRemoteRef(fullRef.slice('refs/remotes/'.length), remoteNames)?.remote ?? fullRef.split('/')[2])
       : null
     branches.push({
       name,
+      // O curto do git é a forma sem ambiguidade: só vai quando o nome sozinho não serve como revisão.
+      ...(short === name ? {} : { rev: short }),
       fullRef,
       remote,
       sha,
-      upstream: upstream || null,
+      // Igual ao `name` da branch acompanhada; se ela não existe mais, a ref sem o prefixo.
+      upstream: upstream ? (names.get(upstream) ?? branchName(upstream)) : null,
       ahead: Number(/ahead (\d+)/.exec(track)?.[1] ?? 0),
       behind: Number(/behind (\d+)/.exec(track)?.[1] ?? 0),
       current: head === '*',
@@ -1345,7 +1368,9 @@ export class GitRepository implements RepoApi {
   async deleteRemoteBranch(remote: string, name: string): Promise<void> {
     assertRef(remote)
     assertRef(name, 'branch')
-    await this.git(['push', '--delete', '--', remote, name])
+    // `heads/x`, e não o nome curto: com uma tag `x` no remoto ele é ambíguo, e sem a branch apagaria a tag. Também
+    // não `refs/heads/x`: com a ref completa o git dá por apagada uma branch que não existe, em vez de avisar.
+    await this.git(['push', '--delete', '--', remote, `heads/${name}`])
   }
 
   /** Cria uma tag; com mensagem, a tag é anotada. */
@@ -1557,7 +1582,9 @@ export class GitRepository implements RepoApi {
   }
 
   async cherryPickBranch(source: string, target: string, options: CherryPickOptions = {}): Promise<OperationResult> {
-    const commits = (await this.branchCommits(source, target)).filter((c) => !c.alreadyApplied)
+    assertRef(target, 'branch')
+    // O alvo é sempre uma branch local: pela ref completa, uma tag de mesmo nome não entra na comparação.
+    const commits = (await this.branchCommits(source, `refs/heads/${target}`)).filter((c) => !c.alreadyApplied)
     if (!commits.length) return { ok: true, message: t('core.nothingToApply', { target, source }), conflicts: [] }
     return this.cherryPickCommits(
       target,
@@ -1997,24 +2024,31 @@ export class GitRepository implements RepoApi {
     const branch = options.branch ?? current.branch
     if (!branch) throw new Error(t('core.pushNeedsBranch'))
     assertRef(branch, 'branch')
-    const info = options.branch ? (await this.branches()).find((b) => !b.remote && b.name === branch) : undefined
+    const branches = options.branch ? await this.branches() : []
+    const info = branches.find((b) => !b.remote && b.name === branch)
     if (options.branch && !info) throw new Error(t('core.pushNeedsBranch'))
     const upstream = options.branch ? (info?.upstream ?? null) : current.upstream
+    // Ref completa: com uma tag de mesmo nome, aqui ou no remoto, o nome curto é ambíguo e o git recusa o envio.
+    const source = info?.fullRef ?? `refs/heads/${branch}`
     let args: string[]
     if (remote) {
-      args = ['push', '-u', ...flags, '--', checkRemote(remote, 'x').name, branch]
+      args = ['push', '-u', ...flags, '--', checkRemote(remote, 'x').name, source]
     } else if (!upstream) {
       const { stdout } = await this.git(['remote'])
       const remotes = stdout.split('\n').filter(Boolean)
       if (!remotes.length) throw new Error(t('core.noRemotes'))
       const first = remotes.includes('origin') ? 'origin' : remotes[0]
-      args = ['push', '-u', ...flags, first, branch]
+      args = ['push', '-u', ...flags, '--', first, source]
     } else if (options.branch) {
       // Outra branch que não a atual: o `git push` sem argumentos só serve para a atual.
-      const parts = await this.splitRemote(upstream)
+      // A remota lida já diz o remoto e a branch de lá, mesmo quando o nome dela não é `<remoto>/<branch>`.
+      const tracked = branches.find((b) => b.remote && b.name === upstream)
+      const parts = tracked?.remote
+        ? { remote: tracked.remote, branch: tracked.fullRef.slice(`refs/remotes/${tracked.remote}/`.length) }
+        : await this.splitRemote(upstream)
       // Upstream sem remoto (outra branch local): não há para onde enviar.
       if (!parts) throw new Error(t('core.invalidRef.ref', { ref: upstream }))
-      args = ['push', ...flags, '--', parts.remote, `${branch}:${parts.branch}`]
+      args = ['push', ...flags, '--', parts.remote, `${source}:refs/heads/${parts.branch}`]
     } else {
       args = ['push', ...flags]
     }

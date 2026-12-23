@@ -140,7 +140,8 @@ export function GitTerminal() {
 
   const context: RepoContext = useMemo(
     () => ({
-      branches: data.branches.map((b) => b.name),
+      // O que se digita vai cru ao git: a sugestão é a forma sem ambiguidade.
+      branches: data.branches.map((b) => b.rev ?? b.name),
       tags: data.tags.map((tag) => tag.name),
       remotes,
       paths: [...new Set([...data.status.staged, ...data.status.unstaged, ...data.status.conflicted].map((f) => f.path))],

@@ -1,4 +1,5 @@
 import type { BranchInfo, CommitInfo, DiffSource, LineKey, PushForce } from '../../shared/types'
+import { revsOf } from './branchRev'
 import { planCheckout, planFromCounts } from './checkoutPlan'
 import type { MenuItem } from './components/ContextMenu'
 import { currentBranch, useAppActions, useRepoData } from './context'
@@ -87,7 +88,7 @@ export function useActions() {
     })
     if (!name) return
     await run(t('busy.creatingBranch', { name }), async () => {
-      await git.createBranch(name, startPoint, checkout)
+      await git.createBranch(name, startPoint ? revsOf(data.branches)(startPoint) : undefined, checkout)
       return t(checkout ? 'actions.newBranch.createdCheckout' : 'actions.newBranch.created', { name })
     })
   }
@@ -180,7 +181,7 @@ export function useActions() {
       confirmLabel: t('actions.newTag.confirm'),
       detail: { label: t('actions.newTag.message'), placeholder: t('actions.newTag.messagePlaceholder'), onDetail: (v) => (message = v) }
     })
-    if (name) await run(t('busy.creatingTag', { name }), () => git.createTag(name, ref, message))
+    if (name) await run(t('busy.creatingTag', { name }), () => git.createTag(name, ref ? revsOf(data.branches)(ref) : undefined, message))
   }
 
   async function deleteTag(name: string) {
@@ -200,7 +201,9 @@ export function useActions() {
       confirmLabel: t('actions.deleteBranch.confirm'),
       danger: true
     })
-    if (ok) await run(t('busy.deletingBranch', { name: branch.name }), () => git.deleteBranch(branch.name, true))
+    // Pelo `fullRef`: é o nome que o git procura em `refs/heads/`, mesmo quando o da tela leva prefixo.
+    const local = branch.fullRef.slice('refs/heads/'.length)
+    if (ok) await run(t('busy.deletingBranch', { name: branch.name }), () => git.deleteBranch(local, true))
   }
 
   /**
@@ -229,7 +232,8 @@ export function useActions() {
       initial: branch.name,
       confirmLabel: t('actions.renameBranch.confirm')
     })
-    if (name && name !== branch.name) await run(t('busy.renamingBranch'), () => git.renameBranch(branch.name, name))
+    const local = branch.fullRef.slice('refs/heads/'.length)
+    if (name && name !== branch.name) await run(t('busy.renamingBranch'), () => git.renameBranch(local, name))
   }
 
   /** Pergunta como aplicar commits numa branch. `subject` descreve o commit quando é só um. */
@@ -265,10 +269,12 @@ export function useActions() {
       checks: [{ id: 'x', label: t('actions.branchDrop.recordOrigin'), checked: true }]
     })
     if (!choice) return
-    if (choice.id === 'merge') await run(t('busy.merge', { ref: source }), () => git.merge(source, target))
-    else if (choice.id === 'rebase') await run(t('busy.rebase', { ref: source }), () => git.rebase(source, target))
+    // Onde a branch entra como revisão vai a forma sem ambiguidade; onde o git espera uma branch, o nome.
+    const revOf = revsOf(data.branches)
+    if (choice.id === 'merge') await run(t('busy.merge', { ref: source }), () => git.merge(revOf(source), target))
+    else if (choice.id === 'rebase') await run(t('busy.rebase', { ref: source }), () => git.rebase(source, revOf(target)))
     else if (choice.id === 'cherry-all')
-      await run(t('busy.cherryPickFrom', { ref: source }), () => git.cherryPickBranch(source, target, { recordOrigin: choice.checks.x }))
+      await run(t('busy.cherryPickFrom', { ref: source }), () => git.cherryPickBranch(revOf(source), target, { recordOrigin: choice.checks.x }))
     else openStudio({ source, target })
   }
 

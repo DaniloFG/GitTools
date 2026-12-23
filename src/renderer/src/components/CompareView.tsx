@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import type { ChangedFile, CommitInfo, Comparison, DiffSource, FileDiff, LineKey } from '../../../shared/types'
 import { useActions } from '../actions'
+import { revsOf } from '../branchRev'
 import { currentBranch, useAppActions, useAppSettings, useRepoData, type CompareRequest } from '../context'
 import { editorKind, editorLabelKey, openEditorItem } from '../editorLabel'
 import { insideVsCode } from '../vscodeBridge'
@@ -19,6 +20,12 @@ import { FileViewOptions } from './ViewOptions'
 import { useSessionState } from '../useSessionState'
 import { LineStats } from './LineStats'
 import { Loader, LoaderPane, LoadingOverlay } from './Loader'
+
+/**
+ * Comparação na tela: `from` e `to` são os nomes, para os rótulos; `fromRev` e `toRev`, o que vai ao git (com uma tag
+ * de mesmo nome da branch, o nome sozinho atingiria a tag).
+ */
+type Shown = Comparison & { fromRev: string; toRev: string }
 
 interface Props {
   request: CompareRequest
@@ -41,7 +48,7 @@ export function CompareView({ request, onRequest }: Props) {
   const [from, setFrom] = useSessionState('compare.from', request.from ?? head ?? 'HEAD')
   const [to, setTo] = useSessionState('compare.to', request.to ?? defaultTo)
   const [sinceBase, setSinceBase] = useSessionState('compare.sinceBase', true)
-  const [comparison, setComparison] = useState<Comparison | null>(null)
+  const [comparison, setComparison] = useState<Shown | null>(null)
   const [loading, setLoading] = useState(false)
   const [active, setActive] = useState<ChangedFile | null>(null)
   /** Último commit clicado nas listas "Só em…" (só fica destacado; ir ao Histórico é pelo menu). */
@@ -72,8 +79,9 @@ export function CompareView({ request, onRequest }: Props) {
     setActive(null)
     setCommit(null)
     try {
-      const result = await git.compare(a.trim(), b.trim(), sinceBase)
-      setComparison(result)
+      const revOf = revsOf(data.branches)
+      const result = await git.compare(revOf(a.trim()), revOf(b.trim()), sinceBase)
+      setComparison({ ...result, from: a.trim(), to: b.trim(), fromRev: result.from, toRev: result.to })
       setActive(result.files[0] ?? null)
     } catch (e) {
       setComparison(null)
@@ -90,10 +98,13 @@ export function CompareView({ request, onRequest }: Props) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [request, sinceBase])
 
-  const base = comparison ? (sinceBase && comparison.mergeBase ? comparison.mergeBase : comparison.from) : null
+  const mergeBase = sinceBase ? comparison?.mergeBase : null
+  const base = comparison ? (mergeBase ?? comparison.fromRev) : null
+  /** O começo do intervalo como se mostra: o commit comum ou o nome. */
+  const baseLabel = comparison ? shortSha(mergeBase ?? comparison.from) : ''
   const [fullFile] = useFullFile()
   const uncapped = useDiffUncapped(active?.path)
-  const source: DiffSource | null = comparison && base ? { kind: 'range', from: base, to: comparison.to, fullFile } : null
+  const source: DiffSource | null = comparison && base ? { kind: 'range', from: base, to: comparison.toRev, fullFile } : null
 
   useEffect(() => {
     setDiff(null)
@@ -194,7 +205,7 @@ export function CompareView({ request, onRequest }: Props) {
   const copyVersion = async (file: ChangedFile) => {
     if (!head || !comparison) return
     await run(t('busy.copyingVersion'), () =>
-      git.cherryPickFiles(head, [comparison.to], file.oldPath ? [file.path, file.oldPath] : [file.path], 'version')
+      git.cherryPickFiles(head, [comparison.toRev], file.oldPath ? [file.path, file.oldPath] : [file.path], 'version')
     )
   }
 
@@ -308,11 +319,11 @@ export function CompareView({ request, onRequest }: Props) {
             onSelectionChange={setSelection}
             panelActions={[
               // As refs comparadas ficavam na barra removida; no menu continuam à vista.
-              { label: `${shortSha(base!)} → ${comparison.to}`, disabled: true },
+              { label: `${baseLabel} → ${comparison.to}`, disabled: true },
               {
                 label: `⧉ ${t('diffExtra.openWindow')}`,
                 hint: t('diffExtra.openWindowHelp'),
-                onClick: () => source && openDiffWindow({ source, path: active.path, title: `${active.path} · ${shortSha(base!)} → ${comparison.to}` })
+                onClick: () => source && openDiffWindow({ source, path: active.path, title: `${active.path} · ${baseLabel} → ${comparison.to}` })
               },
               ...(head
                 ? [

@@ -58,6 +58,7 @@ import { shouldOpenOnStartup } from './conflictScreenPolicy'
 import { createSingleFlight, SKIPPED } from './singleFlight'
 import { dropSession, getSession, isOwnEcho, peekSession, planFor, sessionState, trimSessions, type Wants } from './repoSession'
 import { canLoadMoreLog, checkedRefs, logLimitFor, nextLogPage, scopeKey, scopeLogOptions, scopeOfRefs, type HistoryScope } from './historyScope'
+import { revsOf } from './branchRev'
 import { REPO_VIEWS, SCREEN_IDS, viewAvailable, type ViewId } from './dock'
 import { forgetScreen, openScreen, readScreen, setScreenRoot } from './dockStore'
 import { parseChangesMode, type ChangesMode } from './changesMode'
@@ -1040,7 +1041,7 @@ function RepoView({ repo, several, workspace, settings, onSummary, notify, appMo
         const cached = session.logCache?.key === key ? session.logCache.log : null
         if (cached) log = cached
         else {
-          const fetched = await gitOn.log({ ...scopeLogOptions(s), limit }).catch((e) => {
+          const fetched = await gitOn.log({ ...scopeLogOptions(s, revsOf(branches)), limit }).catch((e) => {
             toast('error', errorMessage(e))
             return null
           })
@@ -1098,7 +1099,7 @@ function RepoView({ repo, several, workspace, settings, onSummary, notify, appMo
     const page = nextLogPage(prev.log.length)
     const reading = (async () => {
       try {
-        const fetched = await gitOn.log({ ...scopeLogOptions(s), ...page })
+        const fetched = await gitOn.log({ ...scopeLogOptions(s, revsOf(prev.branches)), ...page })
         // Mudou enquanto lia (leitura completa, troca de escopo, repositório descartado): a página já não se aplica.
         if (session.data?.log !== prev.log || scopeKey(scopeRef.current) !== scopeKey(s)) return
         const log = [...prev.log, ...fetched]

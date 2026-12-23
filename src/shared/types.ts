@@ -113,7 +113,10 @@ export interface RepoStatus {
 }
 
 export interface BranchInfo {
+  /** A ref sem `refs/heads/` ou `refs/remotes/`: o que a tela mostra e compara. */
   name: string
+  /** Forma sem ambiguidade para usar como revisão (`heads/x`), presente só quando difere de `name` (tag homônima). */
+  rev?: string
   fullRef: string
   remote: string | null
   sha: string
