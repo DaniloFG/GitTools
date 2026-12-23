@@ -395,8 +395,19 @@ function placeMissing(state: DockState, view: ViewId) {
   home.views.push(view)
 }
 
-/** Escolhe, na tela dada, a aba de um grupo já copiado, guardando a anterior para as telas em que a nova não aparece. */
-function choose(g: GroupNode, view: ViewId, screen: ScreenId) {
+/**
+ * Escolhe, na tela dada, a aba de um grupo já copiado, guardando a anterior para as telas em que a nova não aparece.
+ * `state` é o arranjo antes da mudança: as outras telas que mostram o painel (só há com fixados) têm registrada a aba
+ * que estava à frente nelas, senão a nova `active` tomaria o lugar dela.
+ */
+function choose(state: DockState, g: GroupNode, view: ViewId, screen: ScreenId) {
+  const old = groupsOf(state.root).find((x) => x.id === g.id)!
+  for (const other of SCREEN_IDS) {
+    if (other === screen || !inScreen(state, view, other)) continue
+    // Vale também sobre uma escolha que hoje não está à vista: sem isto a tela cairia na `active` nova.
+    const front = effectiveActive(old, (v) => inScreen(state, v, other), other)
+    if (front) g.chosen = { ...g.chosen, [other]: front }
+  }
   const before = g.active && g.active !== view ? [g.active] : []
   const recent = [...before, ...(g.recent ?? []).filter((v) => v !== view && v !== g.active)]
   g.active = view
@@ -446,7 +457,7 @@ export function moveView(state: DockState, view: ViewId, target: DropTarget, scr
     let at = target.index ?? to.views.length
     if (to === from && oldIndex < at) at -= 1
     to.views.splice(Math.max(0, Math.min(at, to.views.length)), 0, view)
-    choose(to, view, screen)
+    choose(state, to, view, screen)
   } else if (target.kind === 'split') {
     const to = groupsOf(next.root).find((g) => g.id === target.group)
     if (!to) return state
@@ -502,16 +513,13 @@ export function hideView(state: DockState, view: ViewId): DockState {
 export function activateView(state: DockState, view: ViewId, screen: ScreenId = screenOf(view)): DockState {
   const g = findGroup(state, view)
   if (!g) return state
-  if (!state.hidden.includes(view)) {
-    const own = g.chosen?.[screen]
-    // Com a escolha da tela gravada, só ela decide. Sem ela e sem fixados, `active` e `recent` já dizem tudo: já está
-    // à frente (a escolhida, ou a primeira quando nenhuma foi escolhida), nada a mudar; sem escolhida mas com recentes,
-    // quem está à frente depende delas, e a escolha precisa ser gravada. Com fixados, outra tela mostra o mesmo painel
-    // e pode mudar `active`: a escolha é registrada mesmo com a aba já à frente.
-    if (own ? own === view : pinnedIn(state, screen).length === 0 && (g.active === view || (!g.active && !g.recent && g.views[0] === view))) return state
-  }
+  // Já está à frente na tela: nada a mudar. Com a escolha da tela gravada, só ela decide; sem ela, vale a escolhida,
+  // ou a primeira quando nenhuma foi escolhida. Sem escolhida mas com recentes, quem está à frente depende delas: a
+  // escolha precisa ser gravada.
+  const own = g.chosen?.[screen]
+  if ((own ? own === view : g.active === view || (!g.active && !g.recent && g.views[0] === view)) && !state.hidden.includes(view)) return state
   const next = cloneDock(state)
-  choose(findGroup(next, view)!, view, screen)
+  choose(state, findGroup(next, view)!, view, screen)
   next.hidden = next.hidden.filter((v) => v !== view)
   return next
 }

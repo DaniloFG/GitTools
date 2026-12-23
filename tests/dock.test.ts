@@ -580,7 +580,7 @@ describe('aba escolhida em cada tela', () => {
     expect(frontOf(hideIn(state, 'commit.diff', 'files'), 'files', 'g-diff')).toBe('files.editor')
   })
 
-  it('arranjo gravado sem a escolha por tela é lido igual, e clicar na aba já à frente a registra', () => {
+  it('arranjo gravado sem a escolha por tela é lido igual, e o Histórico não tira a aba que Files mostrava', () => {
     const saved = defaultDock()
     Object.assign(diffGroup(saved), { active: 'files.editor', recent: ['commit.diff', 'files.blame'] })
     saved.pinned = { files: ['commit.diff'] }
@@ -589,10 +589,32 @@ describe('aba escolhida em cada tela', () => {
     expect(diffGroup(read)).not.toHaveProperty('chosen')
     expect(frontOf(read, 'files', 'g-diff')).toBe('files.editor')
 
-    const clicked = activateView(read, 'files.editor', 'files')
-    expect(clicked).not.toBe(read)
-    expect(diffGroup(clicked).chosen).toEqual({ files: 'files.editor' })
-    expect(frontOf(revealIn(clicked, 'commit.diff', 'history'), 'files', 'g-diff')).toBe('files.editor')
+    // Sem clique nenhum em Files, e também depois de clicar na aba que já estava à frente.
+    for (const before of [read, activateView(read, 'files.editor', 'files')]) {
+      expect(frontOf(revealIn(before, 'commit.diff', 'history'), 'files', 'g-diff')).toBe('files.editor')
+    }
+  })
+
+  it('fixar um painel numa tela não troca a aba que a tela dona dele mostrava', () => {
+    const state = revealIn(defaultDock(), 'tags', 'files')
+    expect(frontOf(state, 'branches', 'g-more')).toBe('stashes')
+    expect(frontOf(state, 'files', 'g-more')).toBe('tags')
+  })
+
+  it('com a aba escolhida oculta, a tela fica na que estava à frente, e não na que outra tela escolher', () => {
+    const state = defaultDock()
+    Object.assign(diffGroup(state), { active: 'files.editor', recent: ['files.blame', 'commit.diff'], chosen: { files: 'files.editor' } })
+    state.pinned = { files: ['commit.diff'] }
+    state.hidden = ['files.editor']
+    expect(frontOf(state, 'files', 'g-diff')).toBe('files.blame')
+    expect(frontOf(revealIn(state, 'commit.diff', 'history'), 'files', 'g-diff')).toBe('files.blame')
+  })
+
+  it('mover em outra tela um painel fixado não o põe à frente de quem o fixou', () => {
+    const state = revealIn(defaultDock(), 'gitlog', 'files')
+    const moved = moveView(state, 'gitlog', { kind: 'tabs', group: 'g-diff' }, 'gitlog')
+    expect(frontOf(moved, 'files', 'g-diff')).toBe('files.blame')
+    expect(frontOf(moved, 'gitlog', 'g-diff')).toBe('gitlog')
   })
 
   it('escolher de novo o que a tela já tinha escolhido não muda o arranjo', () => {
