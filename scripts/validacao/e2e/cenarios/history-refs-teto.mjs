@@ -1,11 +1,13 @@
-// Teto de etiquetas no History (#293): um commit com muitas branches mostra no máximo duas etiquetas (um grupo local com
+// Teto de etiquetas no History (#293, #302): um commit com muitas refs mostra no máximo duas etiquetas (um grupo local com
 // remotas conta como uma), no máximo dois segmentos remotos por grupo, e o resto vira um `+N` cuja dica lista até 20
-// nomes. Cada etiqueta é encurtada para o assunto do commit caber (no mínimo 59 px visíveis). Cada caso tem o seu
-// commit: (a) 200 branches num commit que não é o topo; (b) uma local com 30 remotas, num grupo só; (c) o topo, com a
-// atual num grupo com duas remotas e cinco branches que vêm antes dela na ordem do git; (d) o menu do `+N` faz checkout de uma escondida, que passa
-// a aparecer como atual; (e) HEAD destacado no commit de (a); (f) quatro branches de nomes longos, que são encurtadas.
-// Os refs entram de uma vez com `update-ref --stdin` (um processo, fora do backend, como o `app.git`); as esperas são
-// por condição.
+// nomes. A ordem das vagas: atual/HEAD, depois a ref que casa com a busca, depois locais, remotas e tags. Cada etiqueta é
+// encurtada para o assunto do commit caber (no mínimo 59 px visíveis). Cada caso tem o seu commit: (a) 200 branches num
+// commit que não é o topo; (b) uma local com 30 remotas, num grupo só, e a acompanhada (r05) entre as visíveis; (c) o
+// topo, com a atual num grupo com duas remotas e cinco branches que vêm antes dela na ordem do git; (prioridade) uma
+// local e duas tags: a local fica visível; (busca) a pesquisa põe a ref que casa na segunda vaga; (d) o menu do `+N` faz
+// checkout de uma escondida, que passa a aparecer como atual; (e) HEAD destacado por fora no commit de (a); (f) quatro
+// branches de nomes longos, que são encurtadas. Os refs entram de uma vez com `update-ref --stdin` (um processo, fora do
+// backend, como o `app.git`); as esperas são por condição.
 import { execFile } from 'node:child_process'
 
 /** Sha curto, como a linha mostra (`shortSha`). */
@@ -18,8 +20,8 @@ const longo = (i) => `feature/etiqueta-com-nome-muito-comprido-${i}`
 /** Largura mínima do assunto visível, em px. Abaixo disso a mensagem do commit não se lê. */
 const LARGURA_MINIMA_ASSUNTO = 59
 
-/** Roda o git com uma entrada no stdin. Um processo só, fora do backend: não entra na conta de processos. */
-function gitComEntrada(dir, args, entrada) {
+/** Roda o git com uma entrada no stdin (vazia por padrão). Um processo só, fora do backend: não entra na conta de processos. */
+function gitComEntrada(dir, args, entrada = '') {
   return new Promise((resolver, rejeitar) => {
     const filho = execFile('git', args, { cwd: dir, encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 }, (erro, stdout) => (erro ? rejeitar(erro) : resolver(stdout)))
     filho.stdin.end(entrada)
@@ -91,7 +93,17 @@ export default {
         for (let i = 1; i <= 5; i++) entrada.push(`create refs/heads/aaa${i} ${demo.merge}`)
         // (f) quatro branches de nomes longos no commit `loginSession`, que não tem outra ref.
         for (let i = 1; i <= 4; i++) entrada.push(`create refs/heads/${longo(i)} ${demo.loginSession}`)
+        // (prioridade) uma local e duas tags no commit `loginValidate`, que não tem outra ref: a local vem antes das tags.
+        entrada.push(`create refs/heads/zeta ${demo.loginValidate}`)
+        entrada.push(`create refs/tags/v-alfa ${demo.loginValidate}`)
+        entrada.push(`create refs/tags/v-beta ${demo.loginValidate}`)
         await gitComEntrada(dir, ['update-ref', '--stdin'], entrada.join('\n') + '\n')
+        // (b) `solo` acompanha r05, que não é das duas primeiras remotas na ordem do git: a acompanhada tem de aparecer.
+        // O remoto precisa de URL e de refspec para o git resolver o upstream; a URL é o próprio repositório (nada é buscado).
+        await gitComEntrada(dir, ['config', 'remote.r05.url', dir])
+        await gitComEntrada(dir, ['config', 'remote.r05.fetch', '+refs/heads/*:refs/remotes/r05/*'])
+        await gitComEntrada(dir, ['config', 'branch.solo.remote', 'r05'])
+        await gitComEntrada(dir, ['config', 'branch.solo.merge', 'refs/heads/solo'])
       }
     })
 
@@ -123,11 +135,13 @@ export default {
     expect.verdadeiro(muitas.nos <= 12, `nós do commit-main (a): ${muitas.nos}, teto 12`)
     cabe(muitas, '(a)')
 
-    // (b) uma local e 30 remotas: um grupo só, com a local e duas remotas, e "+28"; a dica conta as outras 28.
+    // (b) uma local e 30 remotas: um grupo só, com a local e duas remotas, e "+28"; a dica conta as outras 28. A
+    // acompanhada (r05) fica entre as duas visíveis.
     const remotas = await linhaCom(ids.count, (e) => e.mais !== null, 'linha do commit com 30 remotas e +N')
     expect.igual(remotas.rotulos.length, 1, 'etiquetas visíveis (b): um grupo só')
     expect.igual(remotas.rotulos[0].grupo.length, 3, 'segmentos do grupo (b)')
     expect.igual(remotas.rotulos[0].grupo[0], 'solo', 'a local vem primeiro no grupo (b)')
+    expect.verdadeiro(remotas.rotulos[0].grupo.includes('r05'), `acompanhada r05 visível no grupo (b): ${remotas.rotulos[0].grupo}`)
     expect.igual(remotas.mais, '+28', 'refs escondidas (b)')
     expect.igual(remotas.dica.at(-1), 'and 8 more', 'última linha da dica (b)')
     cabe(remotas, '(b)')
@@ -148,6 +162,37 @@ export default {
     expect.igual(topo.dica.length, 4, 'linhas da dica (c)')
     expect.igual(topo.dica.filter((n) => /^aaa\d$/.test(n)).length, 4, 'as quatro escondidas da dica são aaa (c)')
     cabe(topo, '(c)')
+
+    // (prioridade) uma local e duas tags: a local fica visível com uma das tags; "+1", e a dica é a outra tag, com `⌂ `.
+    const prio = await linhaCom(ids.loginValidate, (e) => e.mais !== null, 'linha com zeta e duas tags, com +N')
+    expect.igual(prio.rotulos.length, 2, 'etiquetas visíveis (prioridade)')
+    expect.verdadeiro(prio.rotulos.includes('zeta'), `zeta visível (prioridade): ${prio.rotulos}`)
+    expect.igual(prio.mais, '+1', 'refs escondidas (prioridade)')
+    expect.igual(prio.dica.length, 1, 'linhas da dica (prioridade)')
+    const tagVisivel = prio.rotulos.find((r) => typeof r === 'string' && r.startsWith('⌂ '))
+    expect.igual([tagVisivel, prio.dica[0]].sort(), ['⌂ v-alfa', '⌂ v-beta'], 'uma tag visível e a outra na dica (prioridade)')
+    cabe(prio, '(prioridade)')
+
+    // (busca) a pesquisa põe a ref que casa na segunda vaga. Com a busca ativa, a lista mostra só o commit que casa.
+    // Antes de (d), para o HEAD ainda estar em main. A volta da lista é esperada por condição.
+    const linhasAntes = await app.page.locator('.commit-row').count()
+    await app.page.locator('#history-search').fill('ramo-150')
+    const busca150 = await linhaCom(ids.discount, (e) => e.rotulos.includes('ramo-150'), 'linha de ramo-150 visível na busca')
+    expect.igual(busca150.rotulos.length, 2, 'etiquetas visíveis na busca ramo-150')
+    expect.igual(busca150.mais, '+198', 'refs escondidas na busca ramo-150')
+    await app.page.locator('#history-search').fill('')
+    await linhaCom(ids.discount, (e) => !e.rotulos.includes('ramo-150'), 'linha sem ramo-150 depois de limpar a busca')
+    await expect.pagina((n) => document.querySelectorAll('.commit-row').length === n, linhasAntes, 'lista com o mesmo número de linhas de antes da busca')
+
+    await app.page.locator('#history-search').fill('ramo-1')
+    const busca1 = await linhaCom(ids.discount, (e) => e.rotulos.length === 2 && e.rotulos.every((r) => typeof r === 'string' && r.startsWith('ramo-1')), 'duas etiquetas da busca ramo-1')
+    expect.igual(busca1.mais, '+198', 'refs escondidas na busca ramo-1')
+    expect.igual(busca1.dica.length, 21, 'linhas da dica na busca ramo-1')
+    expect.igual(busca1.dica.at(-1), 'and 178 more', 'última linha da dica na busca ramo-1')
+    expect.verdadeiro(busca1.dica.slice(0, -1).every((n) => n.startsWith('ramo-1')), `nomes da dica na busca ramo-1 (vagas de busca primeiro): ${busca1.dica}`)
+    await app.page.locator('#history-search').fill('')
+    await linhaCom(ids.discount, (e) => !e.rotulos.some((r) => typeof r === 'string' && r.startsWith('ramo-1')) || e.rotulos.length !== 2, 'linha volta ao normal depois de limpar a busca ramo-1')
+    await expect.pagina((n) => document.querySelectorAll('.commit-row').length === n, linhasAntes, 'lista com o mesmo número de linhas depois da busca ramo-1')
 
     // (d) o menu do +N tem o checkout de uma escondida; ao fazê-lo, ela vira a atual, e a linha segue com duas e "+198".
     const escondida = muitas.dica[0]
