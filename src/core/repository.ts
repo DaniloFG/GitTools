@@ -1173,8 +1173,9 @@ export class GitRepository implements RepoApi {
     }
 
     try {
-      if (mode === 'merge') await this.assertNothingOverwritten(target)
-      // `--no-overwrite-ignore` só vale em avanço rápido; no merge quem protege é a conferência acima.
+      // No avanço rápido o `--no-overwrite-ignore` protege os arquivos, mas no Windows o git atravessa junção como se
+      // fosse pasta, e o arquivo novo do remoto entraria pela junção, fora do repositório. Por isso lá a conferência roda também.
+      if (mode === 'merge' || process.platform === 'win32') await this.assertNothingOverwritten(target)
       const how = mode === 'ff' ? ['--ff-only', '--no-overwrite-ignore'] : ['--no-edit', '--ff']
       // No merge, sem seguir pasta renomeada: o git moveria o arquivo novo do remoto para um caminho que a conferência
       // não olhou, por cima de um ignorado que estivesse lá.

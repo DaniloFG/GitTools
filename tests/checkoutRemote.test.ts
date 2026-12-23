@@ -270,6 +270,43 @@ describe('checkoutAndUpdate', () => {
       expect((await t.repo.checkoutAndUpdate('origin/x', mode)).ok).toBe(true)
       expect(workingFiles(t.dir)['a.txt/dentro.txt']).toBe('pasta\n')
     })
+
+    it(`junção ignorada com conteúdo que colide com o do remoto não é sobrescrita (${mode})`, async (ctx) => {
+      const t = await withRemote()
+      if (mode === 'merge') await t.commitLocal({ 'local.txt': 'l\n' })
+      await t.publish({ 'cache/item.txt': 'do remoto\n' })
+      const outside = tempDir()
+      writeFileSync(join(outside, 'item.txt'), 'meu\n')
+      t.exclude('cache')
+      linkOrSkip(ctx, outside, join(t.dir, 'cache'), 'junction')
+
+      await expect(t.repo.checkoutAndUpdate('origin/x', mode)).rejects.toThrow()
+
+      expect(readFileSync(join(outside, 'item.txt'), 'utf8')).toBe('meu\n')
+    })
+
+    it(`link no lugar de uma pasta rastreada não recebe o arquivo novo do remoto (${mode})`, async (ctx) => {
+      const t = await withRemote()
+      await t.publish({ 'd/um.txt': '1\n' })
+      await t.repo.checkoutAndUpdate('origin/x', 'ff')
+      if (mode === 'merge') await t.commitLocal({ 'local.txt': 'l\n' })
+      // A pasta rastreada vira link para outro lugar, que já tem o mesmo um.txt; o remoto acrescenta dois.txt.
+      const outside = tempDir()
+      writeFileSync(join(outside, 'um.txt'), '1\n')
+      rmSync(join(t.dir, 'd'), { recursive: true })
+      linkOrSkip(ctx, outside, join(t.dir, 'd'), 'junction')
+      await t.publish({ 'd/dois.txt': '2\n' })
+
+      if (process.platform === 'win32') {
+        // No Windows o git atravessa a junção como pasta comum, e a pasta rastreada não está ausente do disco.
+        expect((await t.repo.checkoutAndUpdate('origin/x', mode)).ok).toBe(true)
+        expect(readFileSync(join(outside, 'dois.txt'), 'utf8')).toBe('2\n')
+      } else {
+        await expect(t.repo.checkoutAndUpdate('origin/x', mode)).rejects.toThrow()
+        expect(lstatSync(join(t.dir, 'd')).isSymbolicLink()).toBe(true)
+        expect(readdirSync(outside)).toEqual(['um.txt'])
+      }
+    })
   }
 
   describe('merge: o que a conferência de disco libera e o que ela recusa', () => {
@@ -331,7 +368,9 @@ describe('checkoutAndUpdate', () => {
       const t = await withRemote()
       const outside = tempDir()
       await t.git('checkout', '-q', 'x')
-      linkOrSkip(ctx, outside, join(t.dir, 'atalho'), 'junction')
+      // O git do Windows não registra junção como link e vem com core.symlinks desligado: sem isso não há o que commitar.
+      await t.git('config', 'core.symlinks', 'true')
+      linkOrSkip(ctx, outside, join(t.dir, 'atalho'), 'dir')
       await t.commit('link', {})
       await t.git('push', '-q', 'origin', 'x')
       await t.serverGit('pull', '-q', 'origin', 'x')
