@@ -407,6 +407,44 @@ function parseBranches(stdout: string): BranchInfo[] {
   return branches
 }
 
+/**
+ * Caracteres que o git não aceita em nome de branch. Num refspec do `fetch` eles mudariam o que é gravado
+ * (`origin/x:refs/heads/main` escreveria na main), então são recusados antes de qualquer processo.
+ */
+const FORBIDDEN_IN_BRANCH = /[:*?[\\^~]/
+/** Máximo de arquivos citados quando a troca ou a atualização é recusada; o resto vira uma contagem. */
+const REFUSED_FILES_SHOWN = 10
+/** Conferências de disco ao mesmo tempo antes de um merge. */
+const DISK_CHECKS_AT_ONCE = 8
+
+/** Recusa que lista os arquivos que seriam sobrescritos, com teto. */
+function overwriteRefusal(files: readonly string[]): Error {
+  const shown = files.slice(0, REFUSED_FILES_SHOWN)
+  if (files.length > shown.length) shown.push(t('core.otherFiles', { count: files.length - shown.length }))
+  return new Error(t('core.overwritten', { files: shown.join('\n') }))
+}
+
+/**
+ * Traduz as recusas conhecidas do git ao trocar de branch ou atualizar (a saída do git vem sempre em inglês).
+ * Fora desses casos devolve o erro original.
+ */
+function explainRefusal(error: unknown): unknown {
+  if (!(error instanceof GitError)) return error
+  // A mensagem pode ter várias seções (alterados e não rastreados), cada uma com os arquivos em linhas recuadas.
+  const files = new Set<string>()
+  let listing = false
+  for (const line of error.stderr.split('\n')) {
+    if (/would be overwritten by (checkout|merge)|would lose untracked files/.test(line)) listing = true
+    else if (listing && /^[\t ]/.test(line)) files.add(line.replace(/^[\t ]+/, ''))
+    else listing = false
+  }
+  if (files.size > 0) return overwriteRefusal([...files])
+  const worktree = /is already (?:used by worktree|checked out) at '(.*)'/.exec(error.stderr)
+  if (worktree) return new Error(t('core.branchInWorktree', { path: worktree[1] }))
+  if (error.stderr.includes('Not possible to fast-forward')) return new Error(t('core.notFastForward'))
+  return error
+}
+
 /** Caminhos por comando git ao resolver vários conflitos: a linha de comando tem limite de tamanho. */
 const CONFLICT_BATCH = 100
 
@@ -1041,15 +1079,111 @@ export class GitRepository implements RepoApi {
     return exitCode === 0
   }
 
+  /** `git checkout` com as recusas conhecidas traduzidas. */
+  private async switchTo(args: string[]): Promise<void> {
+    try {
+      await this.git(['checkout', ...args])
+    } catch (error) {
+      throw explainRefusal(error)
+    }
+  }
+
   async checkout(ref: string): Promise<void> {
     assertRef(ref)
     if (!(await this.refExists(`refs/heads/${ref}`)) && (await this.refExists(`refs/remotes/${ref}`))) {
       const local = ref.slice(ref.indexOf('/') + 1)
-      if (await this.refExists(`refs/heads/${local}`)) await this.git(['checkout', local, '--'])
-      else await this.git(['checkout', '--track', ref, '--'])
+      if (await this.refExists(`refs/heads/${local}`)) await this.switchTo([local, '--'])
+      else await this.switchTo(['--track', ref, '--'])
       return
     }
-    await this.git(['checkout', ref, '--'])
+    await this.switchTo([ref, '--'])
+  }
+
+  /** Commits que só `a` tem (`ahead`) e que só `b` tem (`behind`). */
+  async aheadBehind(a: string, b: string): Promise<{ ahead: number; behind: number }> {
+    assertRef(a)
+    assertRef(b)
+    const { stdout } = await this.git(['rev-list', '--left-right', '--count', `${a}...${b}`, '--'])
+    const [ahead, behind] = stdout.trim().split(/\s+/).map(Number)
+    return { ahead, behind }
+  }
+
+  /**
+   * Troca para a local de `ref` (`remoto/x`), se ainda não for a atual, busca só essa branch e junta o que veio.
+   * Não é `git pull`: este puxaria do upstream de `x`, que pode ser outro remoto. Nunca força, reescreve nem
+   * guarda no stash. Se o git recusar a atualização, volta para onde estava.
+   */
+  async checkoutAndUpdate(ref: string, mode: 'ff' | 'merge'): Promise<OperationResult> {
+    assertRef(ref)
+    const slash = ref.indexOf('/')
+    const remote = ref.slice(0, slash)
+    const branch = ref.slice(slash + 1)
+    if (slash <= 0 || !branch || FORBIDDEN_IN_BRANCH.test(ref)) throw new Error(t('core.invalidRef.ref', { ref }))
+    assertRef(remote)
+    assertRef(branch, 'branch')
+    if (mode !== 'ff' && mode !== 'merge') throw new Error(t('core.invalidRef.ref', { ref: String(mode) }))
+
+    if ((await this.operationState()).kind !== 'none') throw new Error(t('core.operationPending'))
+    const symbolic = await this.git(['symbolic-ref', '-q', 'HEAD'], { okExitCodes: [0, 1] })
+    const current = symbolic.exitCode === 0 ? symbolic.stdout.trim() : null
+    const origin = current ? current.replace(/^refs\/heads\//, '') : (await this.git(['rev-parse', 'HEAD'])).stdout.trim()
+    // A volta passa a origem ao `checkout`: um HEAD adulterado com nome "-f" viraria opção e descartaria alterações.
+    assertRef(origin, 'branch')
+    // A ref completa impede que um nome começado por "+" vire um refspec forçado.
+    await this.git(['fetch', '--', remote, `refs/heads/${branch}`])
+    const switched = current !== `refs/heads/${branch}`
+    if (switched) await this.switchTo(['--no-overwrite-ignore', branch, '--'])
+
+    const target = `refs/remotes/${ref}`
+    try {
+      if (mode === 'merge') await this.assertNothingOverwritten(target)
+      // `--no-overwrite-ignore` só vale em avanço rápido; no merge quem protege é a conferência acima.
+      const how = mode === 'ff' ? ['--ff-only', '--no-autostash', '--no-overwrite-ignore'] : ['--no-edit', '--ff', '--no-autostash']
+      await this.git(['merge', ...how, target])
+    } catch (error) {
+      // Só disco: distingue o conflito (fica, para resolver) da recusa (volta), sem pagar o `status` na recusa.
+      if ((await this.operationState()).kind !== 'none') return this.conflictResult(error)
+      const refusal = explainRefusal(error)
+      if (switched) {
+        try {
+          await this.switchTo(['--no-overwrite-ignore', origin, '--'])
+        } catch {
+          throw new Error(`${reasonOf(refusal)}\n${t('core.stayedOn', { branch })}`)
+        }
+      }
+      throw refusal
+    }
+    return { ok: true, message: mode === 'ff' ? t('core.pullDone') : t('core.mergeDone', { ref }), conflicts: [] }
+  }
+
+  /**
+   * Antes de um merge: um arquivo que o remoto acrescenta não pode já existir no disco, porque o merge
+   * sobrescreve um ignorado sem avisar. Conservador de propósito: na dúvida (erro de disco, pasta no lugar),
+   * recusa. Custa um `lstat` por arquivo acrescentado, não por arquivo do repositório.
+   */
+  private async assertNothingOverwritten(target: string): Promise<void> {
+    const { stdout } = await this.git(['diff', '-z', '--name-status', '--no-renames', '--diff-filter=AD', 'HEAD', target, '--'])
+    const parts = stdout.split('\0')
+    const added: string[] = []
+    const deleted = new Set<string>()
+    for (let i = 0; i + 1 < parts.length; i += 2) {
+      if (parts[i] === 'D') deleted.add(parts[i + 1])
+      else added.push(parts[i + 1])
+    }
+    const blocked: string[] = []
+    await mapLimit(added, DISK_CHECKS_AT_ONCE, async (path) => {
+      try {
+        await lstat(resolveInside(this.root, path))
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code
+        if (code === 'ENOENT') return
+        // Um ancestral é arquivo: livre só se for o arquivo rastreado que o remoto trocou por pasta.
+        const names = path.split('/')
+        if (code === 'ENOTDIR' && names.some((_, i) => i > 0 && deleted.has(names.slice(0, i).join('/')))) return
+      }
+      blocked.push(path)
+    })
+    if (blocked.length > 0) throw overwriteRefusal(blocked.sort())
   }
 
   private async ensureOnBranch(target: string): Promise<void> {
