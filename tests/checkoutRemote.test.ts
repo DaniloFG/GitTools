@@ -50,7 +50,7 @@ async function withRemote(branch = 'x') {
   await serverGit('config', 'core.autocrlf', 'false')
   const publish = async (files: Record<string, string>, remove: string[] = [], target = branch) => {
     await serverGit('checkout', '-q', target)
-    for (const path of remove) rmSync(join(server, path))
+    for (const path of remove) rmSync(join(server, path), { recursive: true })
     for (const [path, content] of Object.entries(files)) {
       mkdirSync(dirname(join(server, path)), { recursive: true })
       writeFileSync(join(server, path), content)
@@ -270,6 +270,182 @@ describe('checkoutAndUpdate', () => {
       expect(workingFiles(t.dir)['a.txt/dentro.txt']).toBe('pasta\n')
     })
   }
+
+  describe('merge: o que a conferência de disco libera e o que ela recusa', () => {
+    /** Na `x` atual, a local deixa de rastrear `a.txt` e o arquivo continua no disco, ignorado. */
+    async function untrackedByLocal() {
+      const t = await withRemote()
+      await t.git('checkout', '-q', 'x')
+      await t.git('rm', '-q', '--cached', 'a.txt')
+      await t.git('commit', '-q', '-m', 'deixa de rastrear')
+      t.exclude('a.txt')
+      t.write('a.txt', 'meu\n')
+      return t
+    }
+
+    it('arquivo que a local deixou de rastrear e o remoto não tocou: atualiza e o conteúdo fica', async () => {
+      const t = await untrackedByLocal()
+      await t.publish({ 'um.txt': '1\n' })
+
+      expect((await t.repo.checkoutAndUpdate('origin/x', 'merge')).ok).toBe(true)
+      expect(workingFiles(t.dir)).toMatchObject({ 'a.txt': 'meu\n', 'um.txt': '1\n' })
+    })
+
+    it('arquivo que a local deixou de rastrear e o remoto alterou: recusa e nada muda', async () => {
+      const t = await untrackedByLocal()
+      await t.publish({ 'a.txt': 'do remoto\n' })
+      const before = await t.snapshot()
+
+      expect(await messageOf(t.repo.checkoutAndUpdate('origin/x', 'merge'))).toContain('a.txt')
+      expect(await t.snapshot()).toEqual(before)
+    })
+
+    /** `x` com a pasta rastreada `d/`, que o remoto então troca pelo arquivo `d`; a local diverge. */
+    async function folderBecomesFile() {
+      const t = await withRemote()
+      await t.publish({ 'd/dentro.txt': 'i\n' })
+      await t.repo.checkoutAndUpdate('origin/x', 'ff')
+      await t.commitLocal({ 'local.txt': 'l\n' })
+      await t.publish({ d: 'agora arquivo\n' }, ['d'])
+      return t
+    }
+
+    it('pasta rastreada trocada por arquivo: atualiza', async () => {
+      const t = await folderBecomesFile()
+      expect((await t.repo.checkoutAndUpdate('origin/x', 'merge')).ok).toBe(true)
+      expect(workingFiles(t.dir).d).toBe('agora arquivo\n')
+    })
+
+    it('pasta rastreada trocada por arquivo, com um ignorado dentro: recusa e nada se perde', async () => {
+      const t = await folderBecomesFile()
+      t.exclude('segredo')
+      t.write('d/segredo', 'meu\n')
+      const before = await t.snapshot()
+
+      expect(await messageOf(t.repo.checkoutAndUpdate('origin/x', 'merge'))).toContain('d/segredo')
+      expect(await t.snapshot()).toEqual(before)
+    })
+
+    it('link rastreado trocado por pasta: atualiza, sem escrever no destino do link', async (ctx) => {
+      const t = await withRemote()
+      const outside = tempDir()
+      await t.git('checkout', '-q', 'x')
+      linkOrSkip(ctx, outside, join(t.dir, 'atalho'), 'junction')
+      await t.commit('link', {})
+      await t.git('push', '-q', 'origin', 'x')
+      await t.serverGit('pull', '-q', 'origin', 'x')
+      // No servidor o link sai do índice e a pasta entra no lugar.
+      await t.serverGit('checkout', '-q', 'x')
+      await t.serverGit('rm', '-q', 'atalho')
+      await t.publish({ 'atalho/dentro.txt': 'pasta\n' })
+      await t.commit('local', { 'local.txt': 'l\n' })
+
+      expect((await t.repo.checkoutAndUpdate('origin/x', 'merge')).ok).toBe(true)
+      expect(lstatSync(join(t.dir, 'atalho')).isDirectory()).toBe(true)
+      expect(readdirSync(outside)).toEqual([])
+    })
+
+    it('nome com caracteres de padrão do git é só um nome', async () => {
+      const t = await withRemote()
+      await t.commitLocal({ 'local.txt': 'l\n' })
+      // O Windows não aceita "*" nem ":" em nome de arquivo.
+      const names = process.platform === 'win32' ? ['item[1].txt'] : [':(top)x', 'item[1]*.txt']
+      await t.publish(Object.fromEntries(names.map((name) => [name, 'do remoto\n'])))
+      t.exclude('item*')
+      for (const name of [...names, 'item1.txt']) t.write(name, 'meu\n')
+      const before = await t.snapshot()
+
+      const listed = (await messageOf(t.repo.checkoutAndUpdate('origin/x', 'merge'))).split('\n').slice(1)
+      expect(listed).toEqual(names)
+      expect(await t.snapshot()).toEqual(before)
+    })
+
+    // Só reprova sem a proteção onde o disco não diferencia maiúsculas (Windows e macOS no CI).
+    it('ignorado que difere do arquivo do remoto só em maiúsculas não se perde', async () => {
+      const t = await withRemote()
+      await t.commitLocal({ 'local.txt': 'l\n' })
+      await t.publish({ 'segredo.env': 'do remoto\n' })
+      t.exclude('Segredo.env')
+      t.write('Segredo.env', 'meu\n')
+
+      await t.repo.checkoutAndUpdate('origin/x', 'merge').catch(() => undefined)
+
+      expect(readFileSync(join(t.dir, 'Segredo.env'), 'utf8')).toBe('meu\n')
+    })
+  })
+
+  it('clone que só acompanha a main traz o commit novo da branch', async () => {
+    const t = await withRemote()
+    await t.git('config', 'remote.origin.fetch', '+refs/heads/main:refs/remotes/origin/main')
+    const tip = await t.publish({ 'um.txt': '1\n' })
+
+    expect((await t.repo.checkoutAndUpdate('origin/x', 'ff')).ok).toBe(true)
+
+    expect(await t.rev('x')).toBe(tip)
+    expect(await t.rev('origin/x')).toBe(tip)
+  })
+
+  it.each(MODES)('merge.autoStash ligado na configuração não guarda nada no stash (%s)', async (mode) => {
+    const t = await withRemote()
+    if (mode === 'merge') await t.commitLocal({ 'local.txt': 'l\n' })
+    await t.publish({ 'a.txt': 'do remoto\n' })
+    await t.git('config', 'merge.autoStash', 'true')
+    t.write('a.txt', 'sem commit\n')
+    const before = await t.snapshot()
+    const merges: string[][] = []
+    const stop = onGitCommand((entry) => {
+      if (entry.exitCode === undefined && entry.args.includes('merge')) merges.push(entry.args)
+    })
+    try {
+      expect(await messageOf(t.repo.checkoutAndUpdate('origin/x', mode))).toContain('a.txt')
+    } finally {
+      stop()
+    }
+    expect(await t.snapshot()).toEqual(before)
+    expect(merges).toHaveLength(1)
+    // O git anterior ao 2.27 não conhece a opção.
+    expect(merges[0]).not.toContain('--no-autostash')
+  })
+
+  describe('hook post-checkout que falha depois de o git já ter trocado', () => {
+    /** Hook que sai com erro quando o HEAD chega onde `when` (um teste de shell sobre `$head`) disser. */
+    const failWhen = (dir: string, when: string) =>
+      writeFileSync(join(dir, '.git', 'hooks', 'post-checkout'), `#!/bin/sh\nhead=$(git symbolic-ref -q HEAD)\n${when} && exit 1\nexit 0\n`, {
+        mode: 0o755
+      })
+
+    it.each([
+      { when: 'na ida', test: 'test "$head" = refs/heads/x' },
+      { when: 'na ida e na volta', test: 'true' }
+    ])('$when: volta para onde estava e mostra o erro do git', async ({ test }) => {
+      const t = await withRemote()
+      await t.publish({ 'um.txt': '1\n' })
+      const before = await t.snapshot()
+      failWhen(t.dir, test)
+
+      const message = await messageOf(t.repo.checkoutAndUpdate('origin/x', 'ff'))
+
+      expect(message).not.toContain('Não foi possível voltar')
+      expect(await t.snapshot()).toEqual(before)
+    })
+
+    it.each([
+      { where: 'numa branch', detached: false, test: 'test "$head" = refs/heads/main' },
+      { where: 'destacado', detached: true, test: 'test -z "$head"' }
+    ])('só na volta, HEAD $where: avisa só a recusa', async ({ detached, test }) => {
+      const t = await withRemote()
+      await t.publish({ 'a.txt': 'do remoto\n' })
+      if (detached) await t.git('checkout', '-q', '--detach')
+      t.write('a.txt', 'sem commit\n')
+      const before = await t.snapshot()
+      failWhen(t.dir, test)
+
+      const message = await messageOf(t.repo.checkoutAndUpdate('origin/x', 'ff'))
+
+      expect(message).toBe('Estes arquivos seriam sobrescritos. Faça commit, stash ou mova-os antes:\na.txt')
+      expect(await t.snapshot()).toEqual(before)
+    })
+  })
 
   it('avanço rápido pedido numa divergente: aviso e volta', async () => {
     const t = await withRemote()

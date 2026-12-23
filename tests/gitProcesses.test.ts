@@ -311,14 +311,15 @@ describe('GitRepository: processos git do checkout de branch remota', () => {
 
   it('suspeito no disco que é rastreado soma só o ls-files', async () => {
     const t = await withRemoteBranches()
-    // A local tem o arquivo "r" e o remoto tem a pasta "r/": o que está no disco é rastreado.
-    await t.git('checkout', '-q', 'x')
-    await t.commit('r vira arquivo', { r: 'r\n' })
+    // O remoto troca o arquivo "a.txt", rastreado aqui, por uma pasta.
     await t.git('checkout', '-q', '-b', 'vira-pasta', 'origin/x')
-    await t.commit('r vira pasta', { 'r/dentro.txt': 'd\n' })
+    await t.git('rm', '-q', 'a.txt')
+    await t.commit('a vira pasta', { 'a.txt/dentro.txt': 'd\n' })
     await t.git('push', '-q', 'origin', 'vira-pasta:x')
+    await diverge(t)
     await t.git('checkout', '-q', 'x')
-    const { processes } = await countGit(() => t.repo.checkoutAndUpdate('origin/x', 'merge'))
+    const { result, processes } = await countGit(() => t.repo.checkoutAndUpdate('origin/x', 'merge'))
+    expect(result.ok).toBe(true)
     expect(commands(processes)).toEqual(['symbolic-ref', 'fetch', 'diff', 'ls-files', 'merge'])
   })
 
