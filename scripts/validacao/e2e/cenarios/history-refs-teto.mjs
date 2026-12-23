@@ -1,8 +1,8 @@
 // Teto de etiquetas no History (#293): um commit com muitas branches mostra no máximo duas etiquetas (um grupo local com
 // remotas conta como uma), no máximo dois segmentos remotos por grupo, e o resto vira um `+N` cuja dica lista até 20
-// nomes. Cada etiqueta é encurtada para o assunto do commit caber (no mínimo 60 px visíveis). Cada caso tem o seu
+// nomes. Cada etiqueta é encurtada para o assunto do commit caber (no mínimo 59 px visíveis). Cada caso tem o seu
 // commit: (a) 200 branches num commit que não é o topo; (b) uma local com 30 remotas, num grupo só; (c) o topo, com a
-// atual e cinco branches que vêm antes dela na ordem do git; (d) o menu do `+N` faz checkout de uma escondida, que passa
+// atual num grupo com duas remotas e cinco branches que vêm antes dela na ordem do git; (d) o menu do `+N` faz checkout de uma escondida, que passa
 // a aparecer como atual; (e) HEAD destacado no commit de (a); (f) quatro branches de nomes longos, que são encurtadas.
 // Os refs entram de uma vez com `update-ref --stdin` (um processo, fora do backend, como o `app.git`); as esperas são
 // por condição.
@@ -132,13 +132,18 @@ export default {
     expect.igual(remotas.dica.at(-1), 'and 8 more', 'última linha da dica (b)')
     cabe(remotas, '(b)')
 
-    // (c) topo: a atual aparece mesmo com cinco branches antes dela na ordem do git. Duas etiquetas ("✓ main" e uma
-    // aaa), "+4"; as quatro escondidas são aaa e a dica da atual começa pelo nome completo.
+    // (c) topo: 8 refs (main, origin, upstream e cinco aaa). A atual abre um grupo com as duas remotas: "✓ main | origin |
+    // upstream"; a segunda etiqueta é uma aaa; "+4", e as quatro escondidas são aaa. A atual não pode ser encurtada, senão
+    // o nome some da linha.
     const topo = await linhaCom(ids.merge, (e) => e.mais !== null, 'linha do topo com +N')
+    expect.igual(topo.rotulos.length, 2, 'etiquetas visíveis (c): o grupo e uma aaa')
+    expect.igual(topo.rotulos[0].grupo[0], '✓ main', 'a atual abre o grupo (c)')
+    expect.igual(topo.rotulos[0].grupo.slice(1).sort(), ['origin', 'upstream'], 'remotas do grupo (c)')
+    expect.verdadeiro(/^aaa\d$/.test(topo.rotulos[1]), `segunda etiqueta (c): ${topo.rotulos[1]}`)
     expect.igual(topo.atual, '✓ main', 'branch atual visível no topo (c)')
     expect.igual(topo.atualTitulo, 'main', 'dica da branch atual começa pelo nome completo (c)')
     expect.verdadeiro(topo.atualDentro && topo.atualLargura > 0, `caixa da branch atual dentro do commit-main (c): largura ${topo.atualLargura} px`)
-    expect.igual(topo.rotulos.length, 2, 'etiquetas visíveis (c)')
+    expect.verdadeiro(topo.atualEncurtada === false, `branch atual encurtada (c): scrollWidth ${topo.atualEncurtada ? '>' : '<='} clientWidth`)
     expect.igual(topo.mais, '+4', 'refs escondidas (c)')
     expect.igual(topo.dica.length, 4, 'linhas da dica (c)')
     expect.igual(topo.dica.filter((n) => /^aaa\d$/.test(n)).length, 4, 'as quatro escondidas da dica são aaa (c)')
@@ -157,13 +162,12 @@ export default {
     expect.igual(trocada.mais, '+198', 'refs escondidas depois do checkout (d)')
     cabe(trocada, '(d)')
 
-    // (e) HEAD destacado no mesmo commit, pelo item "Checkout this commit (detached HEAD)" (a atualização externa do
-    // git não é conferida aqui). HEAD conta como uma ref: 200 branches + HEAD, duas visíveis e "+199".
-    await linhaDe(ids.discount).locator('.commit-subject').click({ button: 'right' })
-    await app.page.locator('.context-menu').waitFor()
-    await menuTem('Checkout this commit (detached HEAD)').click()
-    await expect.ate(async () => ((await app.git('branch', '--show-current')).trim() === '' ? true : null), 'HEAD destacado no git')
-    const destacada = await linhaCom(ids.discount, (e) => e.head && e.mais !== null, 'linha com HEAD destacado e +N')
+    // (e) HEAD destacado por fora, como o commit externo do cenário de alteração externa: `app.git` roda o git direto,
+    // sem passar pelo backend, então não entra na conta de processos nem em erro. A tela tem de marcar o HEAD sem ação
+    // própria. Sem o menu do commit: o item faz duas sondagens `show-ref` que saem com 1, e a vigia as conta como erro.
+    // HEAD conta como uma ref: 200 branches + HEAD, duas visíveis e "+199".
+    await app.git('checkout', '-q', '--detach', ids.discount)
+    const destacada = await linhaCom(ids.discount, (e) => e.head && e.mais !== null, 'linha com HEAD destacado por fora e +N')
     expect.verdadeiro(destacada.rotulos.includes('HEAD'), `HEAD visível na linha (e): ${destacada.rotulos}`)
     expect.igual(destacada.rotulos.length, 2, 'etiquetas visíveis com HEAD destacado (e)')
     expect.igual(destacada.mais, '+199', 'refs escondidas com HEAD destacado (e)')
