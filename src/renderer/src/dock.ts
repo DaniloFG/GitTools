@@ -170,7 +170,8 @@ export function defaultDock(): DockState {
     pinned: {},
     screenSizes: {},
     root: split('d1', 'row', [0.17, 0.83], [
-      split('d0', 'column', [0.64, 0.36], [group('g-branches', ['branches']), group('g-more', ['tags', 'stashes'])]),
+      // `g-more` começa em Stashes: trocar de tela não escolhe aba, e esta é a que a primeira visita a Branches mostra.
+      split('d0', 'column', [0.64, 0.36], [group('g-branches', ['branches']), group('g-more', ['tags', 'stashes'], 'stashes')]),
       split('d2', 'column', [0.76, 0.24], [
         split('d3', 'row', [0.5, 0.5], [
           split('d4', 'column', [0.3, 0.7], [
