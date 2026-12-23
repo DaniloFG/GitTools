@@ -31,6 +31,7 @@ import {
   zoneAt,
   type DockNode,
   type DockState,
+  type DropTarget,
   type ScreenId,
   type ShownNode,
   type ViewId
@@ -699,6 +700,52 @@ describe('aba escolhida em cada tela', () => {
     }
     expect(state.pinned).toEqual({})
     expect(relevant).toBeGreaterThan(0)
+  })
+})
+
+describe('painel oculto na tela dele e fixado em outra', () => {
+  /** O diff do commit fixado em Files e, depois, fechado no Histórico (a tela dele). */
+  const closedAtHome = () => hideIn(revealIn(defaultDock(), 'commit.diff', 'files'), 'commit.diff', 'history')
+
+  it('escolher o painel onde foi fixado não o reexibe na tela dele', () => {
+    const state = activateView(closedAtHome(), 'files.editor', 'files')
+    for (const next of [activateView(state, 'commit.diff', 'files'), revealIn(state, 'commit.diff', 'files')]) {
+      expect(next.hidden).toEqual(['commit.diff'])
+      expect(inScreen(next, 'commit.diff', 'history')).toBe(false)
+      expect(frontOf(next, 'files', 'g-diff')).toBe('commit.diff')
+    }
+  })
+
+  it('clicar no fixado que já está à frente não muda o arranjo, mesmo oculto na tela dele', () => {
+    // Antes e depois de a escolha de Files ficar gravada.
+    const pinned = closedAtHome()
+    const chosen = activateView(activateView(pinned, 'files.editor', 'files'), 'commit.diff', 'files')
+    for (const state of [pinned, chosen]) {
+      expect(frontOf(state, 'files', 'g-diff')).toBe('commit.diff')
+      expect(activateView(state, 'commit.diff', 'files')).toBe(state)
+      expect(revealIn(state, 'commit.diff', 'files')).toBe(state)
+    }
+  })
+
+  it('mostrar o painel na tela dele o reexibe', () => {
+    const state = revealIn(closedAtHome(), 'commit.diff', 'history')
+    expect(state.hidden).toEqual([])
+    expect(frontOf(state, 'history', 'g-diff')).toBe('commit.diff')
+  })
+
+  it('mover o painel onde foi fixado o mantém oculto na tela dele; movê-lo nela o reexibe', () => {
+    const targets: DropTarget[] = [
+      { kind: 'tabs', group: 'g-branches' },
+      { kind: 'split', group: 'g-main', side: 'bottom' },
+      { kind: 'edge', side: 'right' }
+    ]
+    for (const target of targets) {
+      const fromFiles = moveView(closedAtHome(), 'commit.diff', target, 'files')
+      expect(fromFiles.hidden, target.kind).toEqual(['commit.diff'])
+      expect(frontOf(fromFiles, 'files', findGroup(fromFiles, 'commit.diff')!.id), target.kind).toBe('commit.diff')
+      expect(moveView(closedAtHome(), 'commit.diff', target, 'history').hidden, target.kind).toEqual([])
+      expect(moveView(closedAtHome(), 'commit.diff', target).hidden, target.kind).toEqual([])
+    }
   })
 })
 
