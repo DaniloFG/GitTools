@@ -59,6 +59,44 @@ describe('status, branches e log', () => {
     expect(details.files).toEqual([{ status: 'M', path: 'a.txt', additions: 1, deletions: 1 }])
   })
 
+  it('as refs saem iguais com log.decorate na configuração do git do usuário (#292)', async () => {
+    const t = await createRepo()
+    await t.commit('base', { 'a.txt': 'a\n' })
+    // `base` fica um commit atrás, para o commit com as refs aparecer em `branchCommits`.
+    await t.git('branch', 'base')
+    const sha = await t.commit('topo', { 'a.txt': 'b\n' })
+    await t.git('branch', 'outra')
+    await t.git('tag', 'v1')
+    await t.git('update-ref', 'refs/remotes/origin/main', sha)
+
+    const read = async () => {
+      const { generatedAt: _, ...analytics } = await t.repo.analytics()
+      return {
+        log: await t.repo.log(),
+        logAll: await t.repo.log({ all: true }),
+        details: await t.repo.commitDetails(sha),
+        branch: await t.repo.branchCommits('main', 'base'),
+        history: await t.repo.fileHistory('a.txt'),
+        analytics
+      }
+    }
+
+    const before = await read()
+    const refs = ['HEAD -> main', 'tag: v1', 'origin/main', 'outra']
+    for (const commit of [before.log[0], before.logAll[0], before.details, before.branch[0], before.history[0]]) {
+      expect([...commit.refs].sort()).toEqual([...refs].sort())
+    }
+    expect(before.analytics.commits[0].tags).toEqual(['v1'])
+
+    await t.git('config', 'log.decorate', 'full')
+    const full = await read()
+    expect(full).toEqual(before)
+    expect(JSON.stringify(full)).not.toContain('refs/')
+
+    await t.git('config', 'log.decorate', 'short')
+    expect(await t.repo.log()).toEqual(before.log)
+  })
+
   it('pagina o histórico com skip: as páginas somadas são a lista inteira, sem repetir nem pular', async () => {
     const t = await createRepo()
     for (let i = 1; i <= 5; i++) await t.commit(`commit ${i}`, { 'a.txt': `${i}\n` })
