@@ -817,29 +817,38 @@ body.resizing * {
   cursor: default;
 }
 /*
- * Coluna Message estreita: o assunto cede primeiro (até 72 px) e só então as etiquetas encolhem em "…".
- * Escopado em `.commit-main` para não mudar outras telas. Segmento de grupo precisa de `display: block`:
- * como item de um contêiner inline-flex, vira flex e reticências não se aplicam.
+ * Coluna Message estreita: as etiquetas encolhem em "…" e o assunto cede primeiro. Os pesos são relativos e todos
+ * >= 1 (abaixo de 1 não absorvem o espaço todo): remota cede antes da local, e a atual é a última a encolher.
+ * Escopado em `.commit-main`; segmento de grupo é `display: block`, senão as reticências não se aplicam.
  */
 .commit-main > .commit-subject {
-  flex-shrink: 9999;
+  flex-shrink: 99999;
   min-width: 72px;
 }
 .commit-main > .ref,
 .commit-main > .ref-group {
-  flex-shrink: 1;
+  flex-shrink: 10;
   min-width: 28px;
 }
 .commit-main > .ref {
   overflow: hidden;
   text-overflow: ellipsis;
 }
+/* Depois de `.commit-main > .ref`, de mesma especificidade: a branch atual encolhe menos que as outras. */
+.commit-main > .ref-current {
+  flex-shrink: 1;
+}
 .commit-main > .ref-group > .ref {
   display: block;
-  flex-shrink: 1;
-  min-width: 0;
+  flex-shrink: 99;
+  min-width: 28px;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+/* A local (primeiro segmento) vence a regra acima por ter `:first-child` (0,4,0): é ela que fica por último no grupo. */
+.commit-main > .ref-group > .ref:first-child {
+  flex-shrink: 1;
+  min-width: 28px;
 }
 .commit-main > .ref-more,
 .commit-main > .ref-head {

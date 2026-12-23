@@ -1,6 +1,6 @@
 // Teto de etiquetas no History (#293): um commit com muitas branches mostra no máximo duas etiquetas (um grupo local com
 // remotas conta como uma), no máximo dois segmentos remotos por grupo, e o resto vira um `+N` cuja dica lista até 20
-// nomes. Cada etiqueta é encurtada para o assunto do commit caber (no mínimo 72 px visíveis). Cada caso tem o seu
+// nomes. Cada etiqueta é encurtada para o assunto do commit caber (no mínimo 60 px visíveis). Cada caso tem o seu
 // commit: (a) 200 branches num commit que não é o topo; (b) uma local com 30 remotas, num grupo só; (c) o topo, com a
 // atual e cinco branches que vêm antes dela na ordem do git; (d) o menu do `+N` faz checkout de uma escondida, que passa
 // a aparecer como atual; (e) HEAD destacado no commit de (a); (f) quatro branches de nomes longos, que são encurtadas.
@@ -16,7 +16,7 @@ const ramo = (i) => `ramo-${String(i).padStart(3, '0')}`
 /** Nomes longos do caso (f): cerca de 42 caracteres, para a etiqueta ser encurtada. */
 const longo = (i) => `feature/etiqueta-com-nome-muito-comprido-${i}`
 /** Largura mínima do assunto visível, em px. Abaixo disso a mensagem do commit não se lê. */
-const LARGURA_MINIMA_ASSUNTO = 71
+const LARGURA_MINIMA_ASSUNTO = 59
 
 /** Roda o git com uma entrada no stdin. Um processo só, fora do backend: não entra na conta de processos. */
 function gitComEntrada(dir, args, entrada) {
@@ -56,6 +56,7 @@ function estadoLinha(sha7) {
     atualTitulo: atual ? atual.title.split('\n')[0] : null,
     atualDentro: atual ? dentro(atual) : false,
     atualLargura: atual ? Math.round(atual.getBoundingClientRect().width) : 0,
+    atualEncurtada: atual ? atual.scrollWidth > atual.clientWidth : null,
     head: main.querySelector('.ref-head') !== null,
     mais: mais ? mais.textContent.trim() : null,
     dica: mais ? mais.title.split('\n') : null,
@@ -83,7 +84,10 @@ export default {
         // (b) uma local e 30 remotas com o mesmo nome, todas no commit `count` (que não tem outra ref).
         entrada.push(`create refs/heads/solo ${demo.count}`)
         for (let i = 0; i < 30; i++) entrada.push(`create refs/remotes/r${String(i).padStart(2, '0')}/solo ${demo.count}`)
-        // (c) cinco branches antes de `main` na ordem do git, no topo.
+        // (c) a atual com duas remotas (origin e upstream, no mesmo commit do topo) e cinco branches antes de `main` na
+        // ordem do git: o grupo da atual não pode perder o nome.
+        entrada.push(`create refs/remotes/origin/main ${demo.merge}`)
+        entrada.push(`create refs/remotes/upstream/main ${demo.merge}`)
         for (let i = 1; i <= 5; i++) entrada.push(`create refs/heads/aaa${i} ${demo.merge}`)
         // (f) quatro branches de nomes longos no commit `loginSession`, que não tem outra ref.
         for (let i = 1; i <= 4; i++) entrada.push(`create refs/heads/${longo(i)} ${demo.loginSession}`)

@@ -991,7 +991,7 @@ const BranchBadge = memo(function BranchBadge({ name, label, color, remote, hand
     (p) => handlers.current.dropOnBranch(p, name)
   )
   // A dica começa sempre pelo nome completo: com reticências (coluna estreita), é ele que mostra o texto inteiro.
-  const dica =`${current ? t('toolbar.currentBranch') : remote ? t('history.badge.remote') : t('history.badge.local')}\n${t('sidebar.branchTooltip')}`
+  const dica = `${current ? t('toolbar.currentBranch') : remote ? t('history.badge.remote') : t('history.badge.local')}\n${t('sidebar.branchTooltip')}`
   return (
     <span
       className={`ref ${remote ? 'ref-remote' : 'ref-branch'} ${current ? 'ref-current' : ''} ${drop.over ? 'drop-over' : ''}`}
