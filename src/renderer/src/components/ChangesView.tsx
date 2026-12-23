@@ -14,8 +14,8 @@ import { copyText } from '../copy'
 import { t } from '../i18n'
 import { useLayout } from '../layout'
 import { useDrop } from '../useDrop'
-import { revealView, updateDock } from '../dockStore'
-import { activateView, SCREEN_VIEWS, type ViewId } from '../dock'
+import { readScreen, revealView, updateDock } from '../dockStore'
+import { activateView, inScreen, SCREEN_VIEWS, screenOf, type ViewId } from '../dock'
 import { PaneSlot } from '../slots'
 import { CommitBox } from './CommitBox'
 import { DiffView, useFullFile } from './DiffView'
@@ -223,8 +223,10 @@ export function ChangesView() {
     setMode(next === 'stage' ? undefined : next)
     // Só as listas do modo novo voltam: os outros painéis ficam como o usuário os deixou. Com `activateView`, e não
     // `revealView`: este menu também aparece onde as listas foram fixadas, e ali a troca não pode fixar mais nenhuma.
+    // Cada lista é escolhida na tela aberta, se aparece nela; senão, na tela dela.
     const lists: ViewId[] = next === 'check' ? ['changes.files'] : ['changes.unstaged', 'changes.staged']
-    updateDock((s) => lists.reduce(activateView, s))
+    const open = readScreen()
+    updateDock((s) => lists.reduce((dock, view) => activateView(dock, view, inScreen(dock, view, open) ? open : screenOf(view)), s))
   }
   const modes: { id: ChangesMode; label: string; help: string }[] = [
     { id: 'stage', label: t('changes.mode.stage'), help: t('changes.mode.stageHelp') },

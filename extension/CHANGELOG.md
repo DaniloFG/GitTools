@@ -53,6 +53,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Controls reached by keyboard have accessible names and a visible focus ring.
 - On Windows, a git command that finishes no longer fails with a "file is busy" error (EBUSY).
 - Clicking History, Changes or another screen button no longer reopens panels you closed or switches the tab you had selected.
+- A panel shown on more than one screen no longer replaces the tab you selected on another screen.
 
 ## [0.13.0] - 2026-11-11
 

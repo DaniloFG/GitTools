@@ -231,7 +231,7 @@ export function Dock({ meta, available }: DockProps) {
       if (!active) return
       document.body.classList.remove('docking')
       setDrag(null)
-      if (drop && hit) onChange(moveView(latest.current, view, hit.target))
+      if (drop && hit) onChange(moveView(latest.current, view, hit.target, screen))
       // O clique que vem depois de soltar não deve trocar de aba.
       const swallow = (event: MouseEvent) => {
         event.stopPropagation()
@@ -261,11 +261,11 @@ export function Dock({ meta, available }: DockProps) {
       {
         label: t('workbench.splitMenu'),
         disabled: lonely,
-        submenu: sides.map((side) => ({ label: t(SIDE_LABEL[side]), onClick: () => onChange(moveView(latest.current, view, { kind: 'split', group: groupId, side })) }))
+        submenu: sides.map((side) => ({ label: t(SIDE_LABEL[side]), onClick: () => onChange(moveView(latest.current, view, { kind: 'split', group: groupId, side }, screen)) }))
       },
       {
         label: t('workbench.edgeMenu'),
-        submenu: sides.map((side) => ({ label: t(SIDE_LABEL[side]), onClick: () => onChange(moveView(latest.current, view, { kind: 'edge', side })) }))
+        submenu: sides.map((side) => ({ label: t(SIDE_LABEL[side]), onClick: () => onChange(moveView(latest.current, view, { kind: 'edge', side }, screen)) }))
       },
       'separator',
       { label: maximized === groupId ? t('workbench.restoreSize') : t('workbench.maximize'), onClick: () => setMaximized(maximized === groupId ? null : groupId) },
@@ -287,7 +287,7 @@ export function Dock({ meta, available }: DockProps) {
               aria-selected={view === node.active}
               className={`dock-tab ${view === node.active ? 'active' : ''} ${drag?.view === view ? 'dragging' : ''} ${screenOf(view) !== screen ? 'foreign' : ''}`}
               onPointerDown={(e) => startTabDrag(e, view)}
-              onClick={() => onChange(activateView(latest.current, view))}
+              onClick={() => onChange(activateView(latest.current, view, screen))}
               onDoubleClick={() => setMaximized(maximized === node.id ? null : node.id)}
               onContextMenu={(e) => tabMenu(e, view, node.id, node.views.length === 1)}
               onMouseDown={(e) => {
