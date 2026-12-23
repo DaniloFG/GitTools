@@ -64,7 +64,7 @@ export function CompareView({ request, onRequest }: Props) {
   const refs = [
     'HEAD',
     ...data.branches.map((b) => b.name),
-    ...data.tags.map((t) => t.name)
+    ...data.tags.map((t) => t.rev ?? t.name)
   ]
 
   // Uma nova solicitação (vinda de um menu) substitui os campos.

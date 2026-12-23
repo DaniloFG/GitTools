@@ -81,7 +81,7 @@ describe('leitura com branch e tag de mesmo nome', () => {
       expect(x).toMatchObject({ name: 'x', rev: 'heads/x', sha: t.branchSha })
       expect(branches.find((b) => b.name === 'main')).not.toHaveProperty('rev')
     }
-    expect((await t.repo.refs()).tags).toEqual([{ name: 'tags/x', sha: t.tagSha }])
+    expect((await t.repo.refs()).tags).toEqual([{ name: 'x', rev: 'tags/x', sha: t.tagSha }])
 
     await t.repo.checkout(await t.x())
     expect((await t.branch()).current).toBe(true)
@@ -378,5 +378,80 @@ describe('local `origin/x` e remota `origin/x`', () => {
     // O nome que a interface passa a apagar e renomear sai do `fullRef`.
     await t.repo.deleteBranch(local.fullRef.slice('refs/heads/'.length), true)
     expect((await t.repo.branches()).map((b) => b.fullRef)).not.toContain('refs/heads/origin/x')
+  })
+})
+
+describe('tag com o nome de uma branch: nome próprio e revisão em `rev` (#300)', () => {
+  it('tags() e refs() dão o nome da tag e `rev`; sem homônima, sem `rev`; a ordem é a mesma nas duas', async () => {
+    const t = await withHomonym()
+    await t.git('tag', '-a', 'v1', '-m', 'anotada', t.mainSha)
+    const tags = await t.repo.tags()
+    expect(tags).toEqual(expect.arrayContaining([{ name: 'x', rev: 'tags/x', sha: t.tagSha }]))
+    expect(tags.find((tag) => tag.name === 'v1')).toEqual({ name: 'v1', sha: t.mainSha })
+    expect(tags.find((tag) => tag.name === 'v1')).not.toHaveProperty('rev')
+    expect((await t.repo.refs()).tags).toEqual(tags)
+
+    // Anotada e homônima: o sha continua o do commit, não o do objeto da tag.
+    await t.git('tag', '-f', '-a', 'x', '-m', 'anotada', t.tagSha)
+    for (const list of [await t.repo.tags(), (await t.repo.refs()).tags])
+      expect(list.find((tag) => tag.name === 'x')).toEqual({ name: 'x', rev: 'tags/x', sha: t.tagSha })
+  })
+
+  it('com core.warnAmbiguousRefs=false, a tag continua com `rev`', async () => {
+    const t = await withHomonym()
+    await t.git('config', 'core.warnAmbiguousRefs', 'false')
+    const expected = [{ name: 'x', rev: 'tags/x', sha: t.tagSha }]
+    expect(await t.repo.tags()).toEqual(expected)
+    expect((await t.repo.refs()).tags).toEqual(expected)
+  })
+
+  it('apaga a tag e deixa a branch', async () => {
+    const t = await withHomonym()
+    const [tag] = await t.repo.tags()
+    await t.repo.deleteTag(tag.name)
+    expect(await t.repo.tags()).toEqual([])
+    expect(await t.sha('refs/heads/x')).toBe(t.branchSha)
+  })
+
+  it('checkout da revisão destaca o HEAD no commit da tag', async () => {
+    const t = await withHomonym()
+    const [tag] = await t.repo.tags()
+    const plan = planCheckout(await t.repo.branches(), tag.rev ?? tag.name)
+    expect(plan).toEqual({ kind: 'checkout', target: 'tags/x' })
+    await t.repo.checkout(tag.rev ?? tag.name)
+    expect(await t.headRef()).toBe('')
+    expect(await t.sha('HEAD')).toBe(t.tagSha)
+  })
+
+  it('cria branch e compara a partir da revisão, atingindo a tag', async () => {
+    const t = await withHomonym()
+    const [tag] = await t.repo.tags()
+    const rev = await t.revOf(tag.rev ?? tag.name)
+    await t.repo.createBranch('nova', rev)
+    expect(await t.sha('refs/heads/nova')).toBe(t.tagSha)
+    await t.repo.createBranch('outra', rev, true)
+    expect(await t.sha('refs/heads/outra')).toBe(t.tagSha)
+
+    const result = await t.repo.compare(rev, await t.revOf('main'), true)
+    expect(result.onlyFrom.map((c) => c.subject)).toEqual(['na tag'])
+    expect(result.onlyTo).toEqual([])
+    await t.tagUntouched()
+  })
+
+  it('tag `origin/x` homônima da remota: nome próprio, ações na tag e apagar deixa a remota', async () => {
+    const t = await withHomonymAndRemote()
+    await t.git('push', '-q', '-u', 'origin', 'refs/heads/x')
+    await t.git('tag', 'origin/x', t.tagSha)
+    const tag = (await t.repo.tags()).find((item) => item.name === 'origin/x')
+    expect(tag).toEqual({ name: 'origin/x', rev: 'tags/origin/x', sha: t.tagSha })
+    expect((await t.repo.refs()).tags).toEqual(await t.repo.tags())
+
+    await t.repo.checkout(tag!.rev!)
+    expect(await t.headRef()).toBe('')
+    expect(await t.sha('HEAD')).toBe(t.tagSha)
+
+    await t.repo.deleteTag(tag!.name)
+    expect((await t.repo.tags()).map((item) => item.name)).toEqual(['x'])
+    expect(await t.sha('refs/remotes/origin/x')).toBe(t.branchSha)
   })
 })

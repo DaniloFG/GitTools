@@ -369,12 +369,17 @@ function parseBlame(path: string, output: string): BlameResult {
   return result
 }
 
+/** Um trecho do nome do remoto, entre barras: não parece opção, não é oculto e não tem espaço. */
+const REMOTE_SEGMENT = /^[A-Za-z0-9][\w.-]*$/
+
 /** Acesso de alto nível a um repositório git, usado pela interface gráfica. */
 /** Valida nome e URL de um remote antes de passá-los ao git (nada que pareça opção ou tenha espaços). */
 function checkRemote(name: string, url: string): { name: string; url: string } {
   const cleanName = String(name ?? '').trim()
   const cleanUrl = String(url ?? '').trim()
-  if (!/^[A-Za-z0-9][\w.-]*$/.test(cleanName) || cleanName.endsWith('.lock') || cleanName.includes('..')) throw new Error(t('remotes.invalidName'))
+  // O git aceita barra no nome (`my/remote`): a regra vale para cada trecho, o que recusa barra sobrando.
+  const valid = cleanName.split('/').every((part) => REMOTE_SEGMENT.test(part) && !part.endsWith('.lock'))
+  if (!valid || cleanName.includes('..')) throw new Error(t('remotes.invalidName'))
   if (!cleanUrl || cleanUrl.startsWith('-') || /[\0\r\n]/.test(cleanUrl)) throw new Error(t('remotes.invalidUrl'))
   return { name: cleanName, url: cleanUrl }
 }
@@ -409,6 +414,12 @@ function branchNames(rows: readonly string[][]): Map<string, string> {
   const shared = new Set<string>()
   for (const [fullRef] of rows) if (fullRef.startsWith('refs/remotes/') && locals.has(branchName(fullRef))) shared.add(branchName(fullRef))
   return new Map(rows.map(([fullRef, short]) => [fullRef, shared.has(branchName(fullRef)) ? short : branchName(fullRef)]))
+}
+
+/** `name` é a ref sem `refs/tags/`; o curto do git só vai em `rev` quando difere (branch ou remota de mesmo nome). */
+function tagInfo(fullRef: string, short: string, sha: string): TagInfo {
+  const name = fullRef.slice('refs/tags/'.length)
+  return { name, ...(short === name ? {} : { rev: short }), sha }
 }
 
 function parseBranches(stdout: string, remoteNames: ReadonlySet<string>): BranchInfo[] {
@@ -717,15 +728,15 @@ export class GitRepository implements RepoApi {
     const { stdout } = await this.git([
       'for-each-ref',
       '--sort=-creatordate',
-      '--format=%(refname:short)%1f%(objectname)%1f%(*objectname)',
+      '--format=%(refname)%1f%(refname:short)%1f%(objectname)%1f%(*objectname)',
       'refs/tags'
     ])
     return stdout
       .split('\n')
       .filter(Boolean)
       .map((line) => {
-        const [name, sha, peeled] = line.split(FS)
-        return { name, sha: peeled || sha }
+        const [fullRef, short, sha, peeled] = line.split(FS)
+        return tagInfo(fullRef, short, peeled || sha)
       })
   }
 
@@ -734,18 +745,18 @@ export class GitRepository implements RepoApi {
     const format = `${BRANCH_FORMAT}%1f%(*objectname)%1f%(creatordate:unix)`
     const { stdout } = await this.git(['for-each-ref', `--format=${format}`, 'refs/heads', 'refs/remotes', 'refs/tags'])
     const branchLines: string[] = []
-    const tags: { name: string; sha: string; date: number }[] = []
+    const tags: { tag: TagInfo; date: number }[] = []
     for (const line of stdout.split('\n')) {
       if (!line) continue
       const fields = line.split(FS)
       if (fields[0].startsWith('refs/tags/')) {
-        // nome curto, objeto (ou o objeto apontado, se a tag é anotada) e data de criação
-        tags.push({ name: fields[1], sha: fields[8] || fields[2], date: Number(fields[9]) || 0 })
+        // ref, nome curto, objeto (ou o objeto apontado, se a tag é anotada) e data de criação
+        tags.push({ tag: tagInfo(fields[0], fields[1], fields[8] || fields[2]), date: Number(fields[9]) || 0 })
       } else branchLines.push(fields.slice(0, 8).join(FS))
     }
     // Mesma ordem de `tags()`: mais recentes primeiro e, em empate, pelo nome.
-    tags.sort((a, b) => b.date - a.date || (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
-    return { branches: await this.parseBranchLines(branchLines.join('\n')), tags: tags.map(({ name, sha }) => ({ name, sha })) }
+    tags.sort((a, b) => b.date - a.date || (a.tag.name < b.tag.name ? -1 : a.tag.name > b.tag.name ? 1 : 0))
+    return { branches: await this.parseBranchLines(branchLines.join('\n')), tags: tags.map(({ tag }) => tag) }
   }
 
   async stashes(): Promise<StashInfo[]> {

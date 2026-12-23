@@ -36,7 +36,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ### Fixed
 
 - A branch with the same name as a tag keeps its menu and double-click in History, and merge, push, compare and the other actions use the branch.
-- Remotes with a slash in their name (such as `my/remote`) are shown in full, and checking out, updating and deleting their branches work.
+- Remotes with a slash in their name (such as `my/remote`) are shown in full; checking out, updating and deleting their branches works, and so do adding, editing, renaming and removing the remote and choosing it in the push dialog.
+- A tag with the same name as a branch is listed by its own name, and deleting it, checking it out, comparing it and creating a branch from it use the tag.
 - History branch labels work when your git configuration sets `log.decorate` to `full`.
 - A renamed file with a small edit now shows only the changed lines, not the whole file as new, in Changes (staged), Compare and the file history.
 - The diff window now opens the whole file when "Whole file" is turned on in Settings.

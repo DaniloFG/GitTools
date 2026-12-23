@@ -138,7 +138,10 @@ export interface PushOptions {
 }
 
 export interface TagInfo {
+  /** A ref sem `refs/tags/`: o que a tela mostra e o que `deleteTag` recebe. */
   name: string
+  /** Forma sem ambiguidade para usar como revisão (`tags/x`), presente só quando difere de `name`. */
+  rev?: string
   sha: string
 }
 
