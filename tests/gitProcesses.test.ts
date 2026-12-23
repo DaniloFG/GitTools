@@ -433,3 +433,124 @@ describe('GitRepository: processos git do checkout de branch remota', () => {
     expect(commands(processes)).toEqual(expected)
   })
 })
+
+/** Processo a mais de quem repete ou desfaz commits: um `log` com o que eles tocam. Só no Windows. */
+const LOG_CHECK = process.platform === 'win32' ? ['log'] : []
+
+describe('GitRepository: processos git das operações que gravam na pasta de trabalho', () => {
+  type Repo = Awaited<ReturnType<typeof withRemoteBranches>>
+  const shaOf = async (t: Repo, rev: string) => (await t.git('rev-parse', rev)).trim()
+
+  const cases: { name: string; run: (t: Repo) => Promise<() => Promise<unknown>>; expected: (string | undefined)[] }[] = [
+    {
+      name: 'createBranch com checkout a partir de um ponto',
+      run: async (t) => () => t.repo.createBranch('nova', 'origin/x', true),
+      expected: [...(process.platform === 'win32' ? ['show-ref', 'diff'] : []), 'checkout']
+    },
+    {
+      name: 'createBranch com checkout sem ponto de partida',
+      run: async (t) => () => t.repo.createBranch('nova', undefined, true),
+      expected: ['checkout']
+    },
+    {
+      name: 'reset hard',
+      run: async (t) => {
+        const sha = await shaOf(t, 'origin/x')
+        return () => t.repo.resetTo(sha, 'hard')
+      },
+      expected: [...SWITCH_CHECK, 'reset']
+    },
+    {
+      name: 'reset soft não confere nada',
+      run: async (t) => {
+        const sha = await shaOf(t, 'origin/x')
+        return () => t.repo.resetTo(sha, 'soft')
+      },
+      expected: ['reset']
+    },
+    {
+      name: 'cherry-pick',
+      run: async (t) => {
+        const sha = await shaOf(t, 'origin/x')
+        return () => t.repo.cherryPickCommits('main', [sha])
+      },
+      expected: ['rev-list', 'status', ...LOG_CHECK, 'cherry-pick']
+    },
+    {
+      name: 'trazer o arquivo de um commit (versão) não confere com o git',
+      run: async (t) => {
+        const sha = await shaOf(t, 'origin/x')
+        return () => t.repo.cherryPickFiles('main', [sha], ['r.txt'], 'version')
+      },
+      // O `undefined` é o `git --version`, que diz se o git aceita a lista de caminhos pela entrada padrão.
+      expected: ['rev-list', 'status', 'cat-file', undefined, 'checkout']
+    },
+    {
+      name: 'restaurar um arquivo não confere com o git',
+      run: async (t) => {
+        const sha = await shaOf(t, 'origin/x')
+        return () => t.repo.restoreFile(sha, 'r.txt')
+      },
+      expected: ['checkout']
+    },
+    {
+      name: 'revert',
+      run: async (t) => {
+        await t.commit('outro', { 'o.txt': 'o\n' })
+        const sha = await shaOf(t, 'HEAD')
+        return () => t.repo.revertCommit(sha)
+      },
+      expected: ['rev-list', ...LOG_CHECK, 'revert']
+    },
+    {
+      name: 'rebase',
+      run: async (t) => () => t.repo.rebase('x', 'origin/x'),
+      expected: [...SWITCH_CHECK, ...LOG_CHECK, 'rebase']
+    },
+    {
+      name: 'rebase interativo',
+      run: async (t) => {
+        await t.commit('outro', { 'o.txt': 'o\n' })
+        const base = await shaOf(t, 'HEAD~1')
+        const sha = await shaOf(t, 'HEAD')
+        return () => t.repo.interactiveRebase(base, [{ sha, action: 'pick' }])
+      },
+      expected: ['rev-parse', ...SWITCH_CHECK, ...LOG_CHECK, 'rebase']
+    },
+    {
+      name: 'stash apply com arquivo não rastreado',
+      run: async (t) => {
+        t.write('novo.txt', 'n\n')
+        await t.git('stash', 'push', '-q', '-u')
+        return () => t.repo.stashApply(0)
+      },
+      expected: [...LOG_CHECK, 'stash']
+    },
+    {
+      name: 'stash pop sem arquivo não rastreado',
+      run: async (t) => {
+        t.write('a.txt', 'mudado\n')
+        await t.git('stash', 'push', '-q')
+        return () => t.repo.stashApply(0, true)
+      },
+      expected: [...LOG_CHECK, 'stash']
+    },
+    {
+      name: 'pull',
+      run: async (t) => {
+        await t.git('checkout', '-q', 'x')
+        await t.git('branch', '-q', '-u', 'origin/x')
+        return () => t.repo.pull()
+      },
+      // No Windows: o `fetch`, o que o destino tem de novo e o que os commits locais tocam.
+      expected: [...(process.platform === 'win32' ? ['fetch', 'diff', 'log'] : []), 'pull']
+    }
+  ]
+
+  it.each(cases)('$name', async ({ run, expected }) => {
+    const t = await withRemoteBranches()
+    const operation = await run(t)
+    const { processes } = await countGit(operation)
+    expect(commands(processes)).toEqual(expected)
+  })
+})
