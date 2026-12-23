@@ -79,11 +79,16 @@ export default {
     expect.verdadeiro(topo, 'linha do merge (topo do histórico)')
     const grupoMain = topo.filter((x) => x.grupo)
     expect.igual(grupoMain.length, 1, 'grupos na linha de main')
-    expect.igual(grupoMain[0].grupo.map((s) => s.texto), ['✓ main', 'origin', 'upstream'], 'segmentos de main')
+    // A ordem dos remotos é a que o git entrega em %D (regra da issue), não a alfabética: o esperado sai do próprio git.
+    const decorados = (await app.git('log', '-1', '--format=%D', 'main')).trim().split(', ')
+    const remotos = decorados.filter((r) => r === 'origin/main' || r === 'upstream/main').map((r) => r.slice(0, -'/main'.length))
+    expect.igual(remotos.length, 2, 'remotas de main no %D do git (origin e upstream)')
+    expect.igual(grupoMain[0].grupo.map((s) => s.texto), ['✓ main', ...remotos], 'segmentos de main')
     expect.igual(grupoMain[0].grupo.map((s) => s.atual), [true, false, false], 'ref-current só no segmento local')
     expect.igual(topo.filter((x) => !x.grupo), [], 'etiquetas soltas na linha de main (origin/main e origin/HEAD somem)')
     // (d) a dica do segmento remoto mostra o nome completo na primeira linha.
-    expect.verdadeiro(grupoMain[0].grupo[1].dica.startsWith('origin/main'), `dica do segmento origin: ${grupoMain[0].grupo[1].dica}`)
+    const origem = grupoMain[0].grupo.find((s) => s.texto === 'origin')
+    expect.verdadeiro(origem && origem.dica.startsWith('origin/main'), `dica do segmento origin: ${origem?.dica}`)
 
     // (b) feature/x e origin/feature/x agrupam: o nome da local e o segmento remoto.
     const feature = await app.page.evaluate(etiquetas, curto(ids.discount))
