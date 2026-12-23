@@ -191,7 +191,7 @@ export default {
     expect.igual(busca1.dica.at(-1), 'and 178 more', 'última linha da dica na busca ramo-1')
     expect.verdadeiro(busca1.dica.slice(0, -1).every((n) => n.startsWith('ramo-1')), `nomes da dica na busca ramo-1 (vagas de busca primeiro): ${busca1.dica}`)
     await app.page.locator('#history-search').fill('')
-    await linhaCom(ids.discount, (e) => !e.rotulos.some((r) => typeof r === 'string' && r.startsWith('ramo-1')) || e.rotulos.length !== 2, 'linha volta ao normal depois de limpar a busca ramo-1')
+    await linhaCom(ids.discount, (e) => !e.rotulos.some((r) => typeof r === 'string' && r.startsWith('ramo-1')), 'linha sem ramo-1xx depois de limpar a busca ramo-1')
     await expect.pagina((n) => document.querySelectorAll('.commit-row').length === n, linhasAntes, 'lista com o mesmo número de linhas depois da busca ramo-1')
 
     // (d) o menu do +N tem o checkout de uma escondida; ao fazê-lo, ela vira a atual, e a linha segue com duas e "+198".
