@@ -44,13 +44,15 @@ export function useActions() {
     }
     if (plan.kind === 'ask') {
       const { local, current, mode, ahead, behind } = plan
+      // Divergente: a opção de atualizar avisa que haverá commit de merge.
+      const description = mode === 'merge' ? t('actions.branchDrop.mergeHelp') : undefined
       const choice = await choose({
         title: `${ref} → ${local}`,
         message: t('actions.switchBranch.distance', { local, ref, ahead, behind }),
         options: current
-          ? [{ id: 'update', label: t('actions.switchBranch.pull') }]
+          ? [{ id: 'update', label: t('actions.switchBranch.pull'), description }]
           : [
-              { id: 'update', label: t('actions.switchBranch.switchPull') },
+              { id: 'update', label: t('actions.switchBranch.switchPull'), description },
               { id: 'switch', label: t('actions.switchBranch.switchOnly') }
             ]
       })

@@ -278,7 +278,8 @@ async function diverge(t: Awaited<ReturnType<typeof withRemoteBranches>>) {
   await t.git('checkout', '-q', 'main')
 }
 
-const commands = (processes: string[][]) => processes.map((args) => args[0])
+/** Subcomando de cada processo, sem as opções globais (`-c chave=valor`, `--literal-pathspecs`). */
+const commands = (processes: string[][]) => processes.map((args) => args.find((a, i) => !a.startsWith('-') && args[i - 1] !== '-c'))
 
 describe('GitRepository: processos git do checkout de branch remota', () => {
   it('checkout de local: 2; de remota sem local: 4', async () => {
@@ -308,6 +309,19 @@ describe('GitRepository: processos git do checkout de branch remota', () => {
     expect(commands(processes)).toEqual(expected)
   })
 
+  it('suspeito no disco que é rastreado soma só o ls-files', async () => {
+    const t = await withRemoteBranches()
+    // A local tem o arquivo "r" e o remoto tem a pasta "r/": o que está no disco é rastreado.
+    await t.git('checkout', '-q', 'x')
+    await t.commit('r vira arquivo', { r: 'r\n' })
+    await t.git('checkout', '-q', '-b', 'vira-pasta', 'origin/x')
+    await t.commit('r vira pasta', { 'r/dentro.txt': 'd\n' })
+    await t.git('push', '-q', 'origin', 'vira-pasta:x')
+    await t.git('checkout', '-q', 'x')
+    const { processes } = await countGit(() => t.repo.checkoutAndUpdate('origin/x', 'merge'))
+    expect(commands(processes)).toEqual(['symbolic-ref', 'fetch', 'diff', 'ls-files', 'merge'])
+  })
+
   it('HEAD destacado soma 1', async () => {
     const t = await withRemoteBranches()
     await t.git('checkout', '-q', '--detach')
@@ -316,8 +330,8 @@ describe('GitRepository: processos git do checkout de branch remota', () => {
   })
 
   it.each([
-    // Recusado pela conferência de disco: o merge nem roda.
-    { why: 'arquivo no disco', mode: 'merge' as const, expected: ['symbolic-ref', 'fetch', 'checkout', 'diff', 'checkout'] },
+    // Recusado pela conferência de disco: o merge nem roda. O suspeito custa o `ls-files` e o segundo `diff`.
+    { why: 'arquivo no disco', mode: 'merge' as const, expected: ['symbolic-ref', 'fetch', 'checkout', 'diff', 'ls-files', 'diff', 'checkout'] },
     { why: 'recusa do git no avanço rápido', mode: 'ff' as const, expected: ['symbolic-ref', 'fetch', 'checkout', 'merge', 'checkout'] }
   ])('recusa com volta soma só a volta, sem status: $why', async ({ mode, expected }) => {
     const t = await withRemoteBranches()

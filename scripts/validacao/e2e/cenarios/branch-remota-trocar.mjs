@@ -18,7 +18,7 @@ export default {
     // Criar a local: o núcleo pergunta se as branches existem, e "não existe" sai com 1.
     /^git show-ref --verify --quiet refs\/heads\/(origin\/)?nova$/,
     // A recusa de propósito, com README.md sujo.
-    /^git merge --ff-only --no-autostash --no-overwrite-ignore refs\/remotes\/origin\/suja$/
+    /^git -c merge\.autoStash=false merge --ff-only --no-overwrite-ignore refs\/remotes\/origin\/suja$/
   ],
   async passos(app, expect) {
     let pasta = ''

@@ -417,6 +417,17 @@ const REFUSED_FILES_SHOWN = 10
 /** Conferências de disco ao mesmo tempo antes de um merge. */
 const DISK_CHECKS_AT_ONCE = 8
 
+/** O caminho e as pastas acima dele: `a/b/c` dá `a`, `a/b` e `a/b/c`. */
+function withParents(path: string): string[] {
+  const names = path.split('/')
+  return names.map((_, i) => names.slice(0, i + 1).join('/'))
+}
+
+/** Nomes das saídas com `-z` de um comando rodado em lotes. */
+function splitNul(results: readonly RunResult[]): string[] {
+  return results.flatMap((r) => r.stdout.split('\0').filter(Boolean))
+}
+
 /** Recusa que lista os arquivos que seriam sobrescritos, com teto. */
 function overwriteRefusal(files: readonly string[]): Error {
   const shown = files.slice(0, REFUSED_FILES_SHOWN)
@@ -1099,6 +1110,24 @@ export class GitRepository implements RepoApi {
     await this.switchTo([ref, '--'])
   }
 
+  /** A branch em que o HEAD está (`refs/heads/x`); null se destacado. */
+  private async headRef(): Promise<string | null> {
+    const { exitCode, stdout } = await this.git(['symbolic-ref', '-q', 'HEAD'], { okExitCodes: [0, 1] })
+    return exitCode === 0 ? stdout.trim() : null
+  }
+
+  /**
+   * Volta para `origin` depois de uma falha em `branch`. Um hook `post-checkout` que falha faz o `checkout` sair
+   * com erro depois de já ter trocado: só diz que ficou em `branch` se o HEAD continua nela.
+   */
+  private async returnTo(origin: string, branch: string, reason: unknown): Promise<void> {
+    try {
+      await this.switchTo(['--no-overwrite-ignore', origin, '--'])
+    } catch {
+      if ((await this.headRef()) === `refs/heads/${branch}`) throw new Error(`${reasonOf(reason)}\n${t('core.stayedOn', { branch })}`)
+    }
+  }
+
   /** Commits que só `a` tem (`ahead`) e que só `b` tem (`behind`). */
   async aheadBehind(a: string, b: string): Promise<{ ahead: number; behind: number }> {
     assertRef(a)
@@ -1124,87 +1153,99 @@ export class GitRepository implements RepoApi {
     if (mode !== 'ff' && mode !== 'merge') throw new Error(t('core.invalidRef.ref', { ref: String(mode) }))
 
     if ((await this.operationState()).kind !== 'none') throw new Error(t('core.operationPending'))
-    const symbolic = await this.git(['symbolic-ref', '-q', 'HEAD'], { okExitCodes: [0, 1] })
-    const current = symbolic.exitCode === 0 ? symbolic.stdout.trim() : null
+    const current = await this.headRef()
     const origin = current ? current.replace(/^refs\/heads\//, '') : (await this.git(['rev-parse', 'HEAD'])).stdout.trim()
     // A volta passa a origem ao `checkout`: um HEAD adulterado com nome "-f" viraria opção e descartaria alterações.
     assertRef(origin, 'branch')
-    // A ref completa impede que um nome começado por "+" vire um refspec forçado.
-    await this.git(['fetch', '--', remote, `refs/heads/${branch}`])
-    const switched = current !== `refs/heads/${branch}`
-    if (switched) await this.switchTo(['--no-overwrite-ignore', branch, '--'])
-
     const target = `refs/remotes/${ref}`
+    // Destino explícito: num clone `--single-branch` só o FETCH_HEAD seria gravado. O `+` é só da ref de
+    // rastreamento, como no refspec padrão do git; a origem é a ref completa.
+    await this.git(['fetch', '--', remote, `+refs/heads/${branch}:${target}`])
+    const switched = current !== `refs/heads/${branch}`
+    if (switched) {
+      try {
+        await this.switchTo(['--no-overwrite-ignore', branch, '--'])
+      } catch (error) {
+        // Erro que não é recusa conhecida pode vir de um hook `post-checkout`, com a troca já feita.
+        if (error instanceof GitError && (await this.headRef()) === `refs/heads/${branch}`) await this.returnTo(origin, branch, error)
+        throw error
+      }
+    }
+
     try {
       if (mode === 'merge') await this.assertNothingOverwritten(target)
       // `--no-overwrite-ignore` só vale em avanço rápido; no merge quem protege é a conferência acima.
-      const how = mode === 'ff' ? ['--ff-only', '--no-autostash', '--no-overwrite-ignore'] : ['--no-edit', '--ff', '--no-autostash']
-      await this.git(['merge', ...how, target])
+      const how = mode === 'ff' ? ['--ff-only', '--no-overwrite-ignore'] : ['--no-edit', '--ff']
+      // Por `-c`, e não `--no-autostash`, que o git anterior ao 2.27 não conhece.
+      await this.git(['-c', 'merge.autoStash=false', 'merge', ...how, target])
     } catch (error) {
       // Só disco: distingue o conflito (fica, para resolver) da recusa (volta), sem pagar o `status` na recusa.
       if ((await this.operationState()).kind !== 'none') return this.conflictResult(error)
       const refusal = explainRefusal(error)
-      if (switched) {
-        try {
-          await this.switchTo(['--no-overwrite-ignore', origin, '--'])
-        } catch {
-          throw new Error(`${reasonOf(refusal)}\n${t('core.stayedOn', { branch })}`)
-        }
-      }
+      if (switched) await this.returnTo(origin, branch, refusal)
       throw refusal
     }
     return { ok: true, message: mode === 'ff' ? t('core.pullDone') : t('core.mergeDone', { ref }), conflicts: [] }
   }
 
   /**
-   * Antes de um merge: um arquivo que o remoto acrescenta não pode já existir no disco, porque o merge
-   * sobrescreve um ignorado sem avisar. Conservador de propósito: na dúvida (erro de disco, pasta no lugar),
-   * recusa. Custa um `lstat` por arquivo acrescentado, não por arquivo do repositório.
+   * Antes de um merge: o que o remoto mexeu não pode cair em cima de um arquivo fora do índice, porque o merge
+   * sobrescreve um ignorado sem avisar. O que está rastreado o próprio git protege. Custa 1 processo no caso comum
+   * e até 3 quando há suspeito no disco.
    */
   private async assertNothingOverwritten(target: string): Promise<void> {
-    const { stdout } = await this.git(['diff', '-z', '--name-status', '--no-renames', '--diff-filter=AD', 'HEAD', target, '--'])
-    const parts = stdout.split('\0')
-    const added: string[] = []
-    const deleted = new Set<string>()
-    for (let i = 0; i + 1 < parts.length; i += 2) {
-      if (parts[i] === 'D') deleted.add(parts[i + 1])
-      else added.push(parts[i + 1])
-    }
-    // O `lstat` de um caminho atravessa link: um link ignorado no lugar de uma pasta nova pareceria livre, e o
-    // merge o trocaria pela pasta. Cada pasta é conferida uma vez.
-    const links = new Map<string, Promise<boolean>>()
-    const isLink = (dir: string): Promise<boolean> => {
-      let found = links.get(dir)
-      if (!found) {
-        found = lstat(resolveInside(this.root, dir)).then(
-          (stat) => stat.isSymbolicLink(),
-          () => false
-        )
-        links.set(dir, found)
-      }
-      return found
-    }
-    const blocked: string[] = []
-    await mapLimit(added, DISK_CHECKS_AT_ONCE, async (path) => {
-      const names = path.split('/')
-      const above = names.slice(1).map((_, i) => names.slice(0, i + 1).join('/'))
-      for (const dir of above) {
-        if (!(await isLink(dir))) continue
-        // Link rastreado que o remoto troca por pasta está livre; qualquer outro seria perdido.
-        if (!deleted.has(dir)) blocked.push(path)
-        return
-      }
-      try {
-        await lstat(resolveInside(this.root, path))
-      } catch (error) {
-        const code = (error as NodeJS.ErrnoException).code
-        if (code === 'ENOENT') return
-        // Um ancestral é arquivo: livre só se for o arquivo rastreado que o remoto trocou por pasta.
-        if (code === 'ENOTDIR' && above.some((dir) => deleted.has(dir))) return
-      }
-      blocked.push(path)
-    })
+    const { stdout } = await this.git(['diff', '-z', '--name-only', '--no-renames', '--diff-filter=A', 'HEAD', target, '--'])
+    const suspects = await this.entriesOnDisk(stdout.split('\0').filter(Boolean))
+    if (suspects.length === 0) return
+    // Sem opção de exclusão, `--others` lista os não rastreados e os ignorados. `icase`: onde o disco não diferencia
+    // maiúsculas, o `Segredo.env` ignorado é o arquivo que o `segredo.env` do remoto sobrescreveria.
+    const untracked = splitNul(
+      await this.gitInBatches(
+        ['--no-literal-pathspecs', 'ls-files', '-z', '--others', '--'],
+        suspects.map((path) => `:(icase,literal)${path}`)
+      )
+    )
+    if (untracked.length === 0) return
+    // Só conta o que o remoto mexeu desde a base: o que a local deixou de rastrear e o remoto não tocou fica como está.
+    const remoteChanges = await this.gitInBatches(
+      ['--literal-pathspecs', 'diff', '-z', '--name-only', '--no-renames', `HEAD...${target}`, '--'],
+      suspects
+    )
+    const changed = new Set(splitNul(remoteChanges).flatMap(withParents))
+    const counting = new Set(suspects.filter((path) => changed.has(path)).map((path) => path.toLowerCase()))
+    const blocked = untracked.filter((file) => withParents(file.toLowerCase()).some((path) => counting.has(path)))
     if (blocked.length > 0) throw overwriteRefusal(blocked.sort())
+  }
+
+  /**
+   * O que no disco está no lugar de cada caminho novo: a primeira pasta-mãe que não é pasta de verdade (arquivo ou
+   * link) ou, se não houver, o próprio caminho quando existe. Não depende de ENOTDIR (o Windows responde ENOENT).
+   * Cada pasta é conferida uma vez; o custo cresce com os arquivos novos, não com o repositório. Erro de disco
+   * recusa.
+   */
+  private async entriesOnDisk(paths: readonly string[]): Promise<string[]> {
+    const look = async (path: string): Promise<'absent' | 'folder' | 'other'> => {
+      try {
+        return (await lstat(resolveInside(this.root, path))).isDirectory() ? 'folder' : 'other'
+      } catch (error) {
+        const { code } = error as NodeJS.ErrnoException
+        if (code === 'ENOENT' || code === 'ENOTDIR') return 'absent'
+        throw overwriteRefusal([path])
+      }
+    }
+    const folders = new Map<string, ReturnType<typeof look>>()
+    const found = new Set<string>()
+    await mapLimit(paths, DISK_CHECKS_AT_ONCE, async (path) => {
+      for (const dir of withParents(path).slice(0, -1)) {
+        let seen = folders.get(dir)
+        if (!seen) folders.set(dir, (seen = look(dir)))
+        const kind = await seen
+        if (kind === 'other') found.add(dir)
+        if (kind !== 'folder') return
+      }
+      if ((await look(path)) !== 'absent') found.add(path)
+    })
+    return [...found].sort()
   }
 
   private async ensureOnBranch(target: string): Promise<void> {
