@@ -1456,7 +1456,8 @@ export class GitRepository implements RepoApi {
    * com junção solta no caminho). Um processo.
    */
   private async assertLog(revs: string[], range = false): Promise<void> {
-    if (!onWindows()) return
+    // Sem revisão nenhuma o `log` leria o histórico do HEAD.
+    if (!onWindows() || !revs.length) return
     const args = [...TOUCHED_ARGS, '-m', ...(range ? [] : ['--first-parent', '--no-walk'])]
     const stdout = await this.output(args, { input: revs.join('\n') })
     await this.assertNotThroughLink(nulFields(stdout))
@@ -1480,6 +1481,33 @@ export class GitRepository implements RepoApi {
       return []
     })
     await this.assertNotThroughLink(paths)
+  }
+
+  /**
+   * Antes de retomar ou desfazer uma operação parada, só no Windows: a junção pode ter entrado no lugar de uma pasta que
+   * a operação tirou do disco. Abortar e pular passam por um `reset`, continuar e pular repetem commits, e os três
+   * devolvem o autostash. No rebase vale a mesma faixa conferida no começo dele, mais o que a lista trouxer de fora. A
+   * recusa não prende: tirada a junção do caminho listado, a mesma ação conclui.
+   */
+  private async assertResume(kind: OperationState['kind'], action: 'abort' | 'skip' | 'continue'): Promise<void> {
+    if (!onWindows()) return
+    const dir = await this.gitDir()
+    const read = async (name: string) => (await readFile(join(dir, name), 'utf8').catch(() => '')).trim()
+    const rebase = kind === 'rebase'
+    // Só uma das duas pastas do rebase existe, conforme o jeito dele.
+    const state = async (name: string) => (await read(`rebase-merge/${name}`)) || read(`rebase-apply/${name}`)
+    const start = rebase ? await state('orig-head') : kind === 'merge' ? '' : await read('sequencer/head')
+    const revs = [await (rebase ? state('autostash') : read('MERGE_AUTOSTASH'))]
+    let onto = ''
+    // O abort de uma sequência volta ao começo dela, e não ao HEAD.
+    if (action !== 'continue') await this.assertReset((action === 'abort' && start) || 'HEAD')
+    if (action !== 'abort' && kind !== 'merge') {
+      const todo = nonEmptyLines(await read(rebase ? 'rebase-merge/git-rebase-todo' : 'sequencer/todo'))
+      // No `sequencer` a primeira linha é o commit parado, que o git não repete.
+      for (const line of todo.slice(rebase ? 0 : 1)) revs.push(/ ([\da-f]{7,})\b/.exec(line)?.[1] ?? '')
+      if (rebase) revs.push(start, `^${(onto = await state('onto'))}`)
+    }
+    await this.assertReplay(onto, revs.filter(Boolean), !!onto)
   }
 
   /** Só no Windows: o caminho pedido pode ser pasta no commit, e o git grava tudo o que há dentro. Um processo. */
@@ -2132,12 +2160,14 @@ export class GitRepository implements RepoApi {
     }
     const command = commands[op.kind]
     if (!command) throw failure('core.noOperation')
+    await this.assertResume(op.kind, 'continue')
     return this.runOperation(command, () => t('core.operationDone'))
   }
 
   async skipOperation(): Promise<OperationResult> {
     const op = await this.operationState()
     if (op.kind === 'none' || op.kind === 'merge') throw failure('core.cannotSkip')
+    await this.assertResume(op.kind, 'skip')
     return this.runOperation([op.kind, '--skip'], () => t('core.commitSkipped'))
   }
 
@@ -2152,6 +2182,7 @@ export class GitRepository implements RepoApi {
       }
       throw failure('core.noOperation')
     }
+    await this.assertResume(op.kind, 'abort')
     await this.git([op.kind, '--abort'])
   }
 
@@ -2203,6 +2234,10 @@ export class GitRepository implements RepoApi {
         if (!/^(false|no|off|0)?$/i.test(rebase)) throw error
         await this.assertNoLooseLinks('FETCH_HEAD', 'merge')
       }
+      // Com mais de uma `branch.<nome>.merge` o `pull` junta todas, e o nome `FETCH_HEAD` só diz a primeira.
+      const fetched = await readFile(join(await this.gitDir(), 'FETCH_HEAD'), 'utf8')
+      const heads = nonEmptyLines(fetched).filter((line) => !line.includes('\tnot-for-merge\t'))
+      for (const line of heads.slice(1)) await this.assertNoLooseLinks(line.split('\t')[0], 'merge')
     }
     return this.runOperation(['pull', '--no-edit'], () => t('core.pullDone'))
   }
