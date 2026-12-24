@@ -76,7 +76,8 @@ describe('cherry-pick de vários commits com conflitos em sequência', () => {
       counts.push(n)
     }
     // Medido na E5 (#95): 3 processos por parada com conflito. O teto trava a catraca do fluxo atual.
-    expect(Math.max(...counts)).toBeLessThanOrEqual(3)
+    // No Windows há um `log` a mais: a conferência de junção do que falta repetir (#316).
+    expect(Math.max(...counts)).toBeLessThanOrEqual(process.platform === 'win32' ? 4 : 3)
   })
 })
 

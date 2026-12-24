@@ -41,6 +41,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - A tag with the same name as a branch is listed by its own name, and deleting it, checking it out, comparing it and creating a branch from it use the tag.
 - History branch labels work when your git configuration sets `log.decorate` to `full`.
 - On Windows, switching or creating branches, merging, pulling, resetting, cherry-picking, reverting, rebasing, saving or applying a stash and restoring a file no longer write outside the repository through an untracked folder junction; the operation is refused and lists the path.
+- On Windows, aborting, continuing or skipping a merge, cherry-pick, revert or rebase no longer writes outside the repository through an untracked folder junction, and discarding untracked files no longer deletes files behind one; the action is refused and lists the folder.
+- Rebasing, and pulling with rebase, no longer write outside the repository through a symbolic link when your git configuration sets `rebase.backend` to `apply`.
 - Bringing changes or lines from a commit no longer writes outside the repository through a symbolic link; the operation is refused and lists the path.
 - Bringing or restoring a file whose name has characters such as `[`, `]` or `*` no longer changes other files that match it as a pattern.
 - Removing a push URL from a remote works with Windows folder paths and no longer removes other URLs that contain the same text.
