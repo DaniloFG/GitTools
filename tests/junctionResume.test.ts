@@ -6,7 +6,7 @@ import { join } from 'node:path'
 import { describe, expect, it, type TestContext } from 'vitest'
 import type { OperationState } from '../src/shared/types'
 import { linkOrSkip } from './helpers'
-import { expectRefusedOnWindows, tempDir, withJunction, withRemote, workingFiles, type Remote } from './support/junction'
+import { expectRefusedOnWindows, messageOf, tempDir, withJunction, withRemote, workingFiles, type Remote } from './support/junction'
 
 const ITEM = 'cache/item.txt'
 const windows = process.platform === 'win32'
@@ -147,6 +147,57 @@ const cases: Case[] = [
   { name: 'continuar a sequência de revert', arrange: resolved(revertsStopped), run: resume },
   { name: 'concluir o merge com autostash', arrange: resolved(mergeWithAutostash), run: resume },
   { name: 'concluir o rebase com autostash', arrange: resolved(rebaseWithAutostash), run: resume },
+  {
+    // Com `core.abbrev` baixo, a lista da sequência guarda shas de 4 dígitos.
+    name: 'continuar a sequência de cherry-pick com shas curtos',
+    arrange: resolved(async (t) => {
+      await t.git('config', 'core.abbrev', '4')
+      await picksStopped(t)
+    }),
+    run: resume
+  },
+  // Só o Windows confere: o app não começa rebase por patches (#318), e o começado no terminal, nos outros sistemas,
+  // grava através do link como gravaria lá.
+  ...(windows
+    ? [
+        {
+          name: 'continuar o rebase feito por patches',
+          arrange: resolved(async (t) => {
+            await conflictThenItem(t)
+            await t.git('checkout', '-q', 'x')
+            await stoppedAt(t, 'rebase', t.git('rebase', '--apply', 'main'))
+          }),
+          run: resume
+        }
+      ]
+    : []),
+  {
+    // A `main` já contém os commits da `x`, juntados e depois desfeitos: a lista do rebase os repete mesmo assim.
+    name: 'continuar o rebase que repete commits já contidos no destino',
+    arrange: resolved(async (t) => {
+      await t.commitLocal({ 'a.txt': 'da x\n' })
+      await t.commitLocal({ [ITEM]: 'da x\n' })
+      await t.git('merge', '-q', '--no-ff', '--no-edit', 'x')
+      await t.git('revert', '--no-edit', '-m', '1', 'HEAD')
+      await t.commit('mexe', { 'a.txt': 'da main\n' })
+      await stoppedAt(t, 'rebase', t.git('rebase', '--onto', 'main', 'x~2', 'x'))
+    }),
+    run: resume
+  },
+  {
+    name: 'continuar o rebase que recria merges',
+    arrange: resolved(async (t) => {
+      await t.commitLocal({ 'a.txt': 'da x\n' })
+      await t.git('checkout', '-q', '-b', 'lado', 'x')
+      await t.commit('lado', { [ITEM]: 'do lado\n' })
+      await t.git('checkout', '-q', 'x')
+      await t.git('merge', '-q', '--no-ff', '--no-edit', 'lado')
+      await t.git('checkout', '-q', 'main')
+      await t.commit('mexe', { 'a.txt': 'da main\n' })
+      await stoppedAt(t, 'rebase', t.git('rebase', '--rebase-merges', 'main', 'x'))
+    }),
+    run: resume
+  },
   { name: 'pular no rebase', arrange: rebaseStopped, run: skip },
   { name: 'pular na sequência de cherry-pick', arrange: picksStopped, run: skip },
   { name: 'pular na sequência de revert', arrange: revertsStopped, run: skip },
@@ -203,7 +254,17 @@ describe('junção que a operação parada não atravessa: segue', () => {
     { name: 'abortar', arrange: stopped, run: abort },
     { name: 'continuar', arrange: resolved(stopped), run: resume },
     // O commit parado já está resolvido, e nada mais falta: concluir não recria o que ele apagou.
-    { name: 'concluir o merge que apagou a pasta', arrange: resolved(mergeStopped), run: resume }
+    { name: 'concluir o merge que apagou a pasta', arrange: resolved(mergeStopped), run: resume },
+    {
+      // O commit parado apagou a pasta e já está no disco; o que falta não passa por ela.
+      name: 'continuar a sequência em que só o commit parado tocava a pasta',
+      arrange: resolved(async (t) => {
+        await deletedInX(t)
+        await t.commitLocal({ 'outro.txt': 'o\n' })
+        await stoppedAt(t, 'cherry-pick', t.repo.cherryPickCommits('main', [await t.rev('x~1'), await t.rev('x')]))
+      }),
+      run: resume
+    }
   ]
   for (const { name, arrange, run } of untouched) {
     it(name, async (ctx) => {
@@ -213,6 +274,24 @@ describe('junção que a operação parada não atravessa: segue', () => {
       expect(workingFiles(outside)).toEqual({ 'item.txt': 'meu\n' })
     })
   }
+})
+
+// Os arquivos de estado são do repositório, que é hostil: o que não for sha não chega à linha de comando do git.
+describe('estado da operação adulterado', () => {
+  it('um `sequencer/head` com cara de opção não grava fora do repositório', async () => {
+    const t = await withRemote()
+    await picksStopped(t)
+    const target = join(tempDir(), 'saida.txt')
+    writeFileSync(join(t.dir, '.git', 'sequencer', 'head'), `--output=${target}\n`)
+    await t.repo.abortOperation().catch(() => undefined)
+    expect(existsSync(target)).toBe(false)
+  })
+
+  it('um autostash com separador não esvazia a conferência', async (ctx) => {
+    const { t, outside } = await withJunction(ctx, { arrange: resolved(rebaseStopped) })
+    writeFileSync(join(t.dir, '.git', 'rebase-merge', 'autostash'), 'HEAD\n--\nnada\n')
+    await expectRefusedOnWindows(() => resume(t), t, outside)
+  })
 })
 
 describe('junção no lugar de uma pasta rastreada: o git do Windows a trata como pasta comum, e nada é recusado', () => {
@@ -257,14 +336,28 @@ describe('junção no lugar de uma pasta rastreada: o git do Windows a trata com
   }
 })
 
+// O git do Windows lista como não rastreado o que há do outro lado da junção, e o `clean` o apagaria lá.
 describe('descartar um não rastreado que está atrás de uma junção', () => {
-  it('não apaga o arquivo de fora', async (ctx) => {
+  it('não apaga o arquivo de fora, nem mexe nos outros pedidos', async (ctx) => {
     const { t, outside } = await withJunction(ctx, { content: 'meu\n', arrange: async () => undefined })
     t.exclude('nada')
-    const listed = (await t.repo.status()).unstaged.map((f) => f.path)
+    t.write('a.txt', 'mexido\n')
 
-    await t.repo.discardFiles([ITEM]).catch(() => undefined)
+    const running = t.repo.discardFiles(['a.txt', ITEM])
+    await running.catch(() => undefined)
 
-    expect({ listed, outside: workingFiles(outside) }).toMatchObject({ outside: { 'item.txt': 'meu\n' } })
+    expect(workingFiles(outside)).toEqual({ 'item.txt': 'meu\n' })
+    if (!windows) return
+    expect((await messageOf(running)).split('\n').slice(1)).toEqual(['cache'])
+    expect(readFileSync(join(t.dir, 'a.txt'), 'utf8')).toBe('mexido\n')
+  })
+
+  it('o próprio link não rastreado continua podendo ser descartado', async (ctx) => {
+    const t = await withRemote()
+    writeFileSync(join(t.dir, 'alvo.txt'), 'x\n')
+    linkOrSkip(ctx, join(t.dir, 'alvo.txt'), join(t.dir, 'atalho.txt'), 'file')
+    await t.repo.discardFiles(['atalho.txt'])
+    expect(existsSync(join(t.dir, 'atalho.txt'))).toBe(false)
+    expect(existsSync(join(t.dir, 'alvo.txt'))).toBe(true)
   })
 })
