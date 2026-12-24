@@ -18,7 +18,7 @@ import { clampGraphWidth, GRAPH_MIN_WIDTH, parseGraphWidth, resolveGraphWidth } 
 import { git } from '../git'
 import { dateFormatKey, formatGridDateTime, getCurrentLocale, t, type MessageKey } from '../i18n'
 import { graphFor, laneColor, matchesCommit, refName, type GraphRow } from '../graph'
-import { groupRefs } from '../refBadges'
+import { groupRefs, limitRefs } from '../refBadges'
 import { useDrop } from '../useDrop'
 import { FileEntries } from './FileList'
 import { FileViewOptions } from './ViewOptions'
@@ -602,7 +602,7 @@ const CommitRow = memo(function CommitRow({ commit, row, pos, selected, open, te
           case 'subject':
             return (
               <div key={column} className="commit-main">
-                <RefBadges refs={commit.refs} color={row.color} branchByName={branchByName} handlers={handlers} />
+                <RefBadges refs={commit.refs} color={row.color} branchByName={branchByName} handlers={handlers} query={query} />
                 <span className="commit-subject">
                   <Highlight text={commit.subject} query={query} />
                 </span>
@@ -943,12 +943,19 @@ function CommitFiles({
   )
 }
 
-function RefBadges({ refs, color, branchByName, handlers }: { refs: string[]; color: number; branchByName: ReadonlyMap<string, BranchInfo>; handlers: React.RefObject<RowHandlers> }) {
+function RefBadges({ refs, color, branchByName, handlers, query }: { refs: string[]; color: number; branchByName: ReadonlyMap<string, BranchInfo>; handlers: React.RefObject<RowHandlers>; query: string }) {
+  // Teto de etiquetas por linha: sem ele, um commit com 200 refs monta 200 nós que o `overflow: hidden` esconde.
+  // A pesquisa escolhe quais ficam, para a ref que casa não sumir atrás do teto.
+  const { visible, hidden, names } = limitRefs(groupRefs(refs, branchByName), branchByName, query)
+  // A dica do `+N` lista os nomes escondidos; a última linha diz quantos faltam além deles.
+  const faltam = hidden - names.length
+  const dica = faltam > 0 ? `${names.join('\n')}\n${t('history.badge.more', { count: faltam })}` : names.join('\n')
   return (
     <>
-      {groupRefs(refs, branchByName).map(({ ref, remotes }) => {
+      {visible.map(({ ref, remotes }) => {
         if (ref === 'HEAD') return <span key={ref} className="ref ref-head">HEAD</span>
-        if (ref.startsWith('tag: ')) return <span key={ref} className="ref ref-tag">⌂ {ref.slice(5)}</span>
+        // O nome da tag vai no `title`: com as reticências da coluna estreita, a etiqueta pode cortar o texto.
+        if (ref.startsWith('tag: ')) return <span key={ref} className="ref ref-tag" title={ref.slice(5)}>⌂ {ref.slice(5)}</span>
         // A branch atual vem com o prefixo `HEAD -> `; a ref do grupo é a da local, então o nome sai dela.
         const current = ref.startsWith('HEAD -> ')
         const name = current ? ref.slice(8) : ref
@@ -963,6 +970,12 @@ function RefBadges({ refs, color, branchByName, handlers }: { refs: string[]; co
           </span>
         )
       })}
+      {/* Sem manipulador próprio: o botão direito sobe para a linha e abre o menu do commit, que tem as branches escondidas. */}
+      {hidden > 0 && (
+        <span className="ref ref-more" title={dica}>
+          +{hidden}
+        </span>
+      )}
     </>
   )
 }
@@ -978,7 +991,7 @@ const BranchBadge = memo(function BranchBadge({ name, label, color, remote, hand
     (p) => !remote && p.type !== 'files' && !(p.type === 'branch' && p.name === name),
     (p) => handlers.current.dropOnBranch(p, name)
   )
-  // Segmento com outro texto (`origin`): a dica começa pelo nome completo. Com o mesmo texto, a dica é a de sempre.
+  // A dica começa sempre pelo nome completo: com reticências (coluna estreita), é ele que mostra o texto inteiro.
   const dica = `${current ? t('toolbar.currentBranch') : remote ? t('history.badge.remote') : t('history.badge.local')}\n${t('sidebar.branchTooltip')}`
   return (
     <span
@@ -995,7 +1008,7 @@ const BranchBadge = memo(function BranchBadge({ name, label, color, remote, hand
         e.stopPropagation()
         handlers.current.checkoutBranch(name)
       }}
-      title={label !== undefined && label !== name ? `${name}\n${dica}` : dica}
+      title={`${name}\n${dica}`}
       {...drop.props}
     >
       {current ? '✓ ' : ''}

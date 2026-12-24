@@ -139,6 +139,9 @@ export function isDiffWindowRequest(request: unknown): request is DiffWindowRequ
   }
 }
 
+/** Argumento de canal como texto: a interface pode mandar qualquer coisa, e a ausência vira vazio. */
+const text = (value: unknown): string => String(value ?? '')
+
 export class Backend {
   /** Repositórios abertos nesta sessão, pelo root de cada um. */
   readonly repos = new Map<string, GitRepository>()
@@ -206,15 +209,18 @@ export class Backend {
     }
   }
 
+  /** Grava um arquivo na pasta de dados, criando a pasta se preciso. */
+  private async writeData(file: string, value: unknown): Promise<void> {
+    await mkdir(this.host.dataDir(), { recursive: true })
+    await writeFile(file, JSON.stringify(value, null, 2))
+  }
+
   /** Grava a lista: os favoritos ficam sempre; dos demais, só os 15 mais recentes. */
   private saveRecent(list: RecentRepo[]): Promise<void> {
     let others = 0
     const kept = list.filter((r) => r.favorite || ++others <= 15)
     // Em fila, como `saveWorkspace`: `idle()` sabe esperar a gravação, e duas gravações nunca se cruzam.
-    const write = this.savingRecent.then(async () => {
-      await mkdir(this.host.dataDir(), { recursive: true })
-      await writeFile(this.recentFile(), JSON.stringify(kept, null, 2))
-    })
+    const write = this.savingRecent.then(() => this.writeData(this.recentFile(), kept))
     this.savingRecent = write.catch(() => undefined)
     return write
   }
@@ -261,8 +267,7 @@ export class Backend {
     this.saving = this.saving
       .then(async () => {
         if (this.host.workspaceStore) return this.host.workspaceStore.write(file)
-        await mkdir(this.host.dataDir(), { recursive: true })
-        await writeFile(this.workspaceFile(), JSON.stringify(file, null, 2))
+        await this.writeData(this.workspaceFile(), file)
       })
       .catch(() => undefined)
     return this.saving
@@ -337,6 +342,22 @@ export class Backend {
   private repoAt(root: unknown): GitRepository | null {
     if (root === undefined || root === null) return this.repo
     return this.requireRepo(String(root))
+  }
+
+  /** Como `repoAt`, para o pedido que não faz sentido sem repositório. */
+  private repoOrFail(root: unknown): GitRepository {
+    const repo = this.repoAt(root)
+    if (!repo) throw new Error(t('main.noRepository'))
+    return repo
+  }
+
+  /** Os dois repositórios de um pedido que leva algo de um para o outro: abertos e diferentes. */
+  private async openPair(sourceRoot: string, targetRoot: string): Promise<[GitRepository, GitRepository]> {
+    await this.restoreWorkspace()
+    const source = this.requireRepo(sourceRoot)
+    const target = this.requireRepo(targetRoot)
+    if (source === target) throw new Error(t('multiRepo.sameRepository'))
+    return [source, target]
   }
 
   /** Torna ativo um repositório já aberto (e avisa o ambiente). */
@@ -535,19 +556,13 @@ export class Backend {
 
   /** Traz commits de outro repositório aberto e os aplica na branch atual do destino (ambos abertos e diferentes). */
   async cherryPickAcross(sourceRoot: string, targetRoot: string, shas: string[], options?: CherryPickOptions): Promise<OperationResult> {
-    await this.restoreWorkspace()
-    const source = this.requireRepo(sourceRoot)
-    const target = this.requireRepo(targetRoot)
-    if (source === target) throw new Error(t('multiRepo.sameRepository'))
+    const [source, target] = await this.openPair(sourceRoot, targetRoot)
     return target.cherryPickFrom(source.root, shas, options)
   }
 
   /** Traz commits, arquivos ou linhas de outro repositório aberto para a branch atual do destino. */
   async applyAcross(sourceRoot: string, targetRoot: string, request: CrossApply): Promise<OperationResult> {
-    await this.restoreWorkspace()
-    const source = this.requireRepo(sourceRoot)
-    const target = this.requireRepo(targetRoot)
-    if (source === target) throw new Error(t('multiRepo.sameRepository'))
+    const [source, target] = await this.openPair(sourceRoot, targetRoot)
     const strings = (value: unknown): string[] => (Array.isArray(value) ? value.map(String) : [])
     switch (request?.kind) {
       case 'commits':
@@ -555,7 +570,7 @@ export class Backend {
       case 'files':
         return target.cherryPickFilesFrom(source.root, strings(request.shas), strings(request.paths), request.mode === 'version' ? 'version' : 'changes', request.options)
       case 'lines':
-        return target.cherryPickLinesFrom(source.root, request.source, String(request.path ?? ''), Array.isArray(request.lines) ? request.lines : [], request.options)
+        return target.cherryPickLinesFrom(source.root, request.source, text(request.path), Array.isArray(request.lines) ? request.lines : [], request.options)
       default:
         throw new Error(t('multiRepo.invalidRequest'))
     }
@@ -579,18 +594,18 @@ export class Backend {
       case 'app:openRepositories':
         return this.openRepositories()
       case 'app:switchRepository':
-        return this.switchRepository(String(args[0] ?? ''))
+        return this.switchRepository(text(args[0]))
       case 'app:closeRepository':
-        return this.closeRepository(String(args[0] ?? ''))
+        return this.closeRepository(text(args[0]))
       case 'app:cherryPickAcross':
         return this.cherryPickAcross(
-          String(args[0] ?? ''),
-          String(args[1] ?? ''),
+          text(args[0]),
+          text(args[1]),
           Array.isArray(args[2]) ? args[2].map(String) : [],
           args[3] as CherryPickOptions | undefined
         )
       case 'app:applyAcross':
-        return this.applyAcross(String(args[0] ?? ''), String(args[1] ?? ''), args[2] as CrossApply)
+        return this.applyAcross(text(args[0]), text(args[1]), args[2] as CrossApply)
       case 'app:initRepository': {
         const folder = await host.pickFolder({ title: t('main.initDialogTitle'), create: true })
         return folder ? this.setRepository(await GitRepository.init(folder)) : null
@@ -600,11 +615,11 @@ export class Backend {
       case 'app:recentRepositories':
         return this.loadRecent()
       case 'app:removeRecentRepository': {
-        const path = String(args[0] ?? '')
+        const path = text(args[0])
         return this.saveRecent((await this.loadRecent()).filter((r) => r.path !== path))
       }
       case 'app:setRepositoryFavorite': {
-        const path = String(args[0] ?? '')
+        const path = text(args[0])
         const favorite = args[1] === true
         return this.saveRecent(
           (await this.loadRecent()).map((r) => {
@@ -618,8 +633,7 @@ export class Backend {
         return this.loadSettings()
       case 'app:saveSettings': {
         const normalized = normalizeSettings(args[0])
-        await mkdir(host.dataDir(), { recursive: true })
-        await writeFile(this.settingsFile(), JSON.stringify(normalized, null, 2))
+        await this.writeData(this.settingsFile(), normalized)
         host.settingsChanged(normalized)
         return
       }
@@ -634,7 +648,7 @@ export class Backend {
         // Argumentos: [caminho relativo, root?]
         const repo = this.repoAt(args[1])
         if (!repo) return
-        await host.openPath(resolveInside(repo.root, String(args[0] ?? '')))
+        await host.openPath(resolveInside(repo.root, text(args[0])))
         return
       }
       case 'app:detectEditors':
@@ -643,9 +657,8 @@ export class Backend {
         return host.chooseEditor()
       case 'app:openInEditor': {
         // Argumentos: [caminho relativo, root?]
-        const repo = this.repoAt(args[1])
-        if (!repo) throw new Error(t('main.noRepository'))
-        const relativePath = String(args[0] ?? '')
+        const repo = this.repoOrFail(args[1])
+        const relativePath = text(args[0])
         // Sempre o caminho absoluto: o editor pode ser iniciado de outra pasta de trabalho.
         const full = resolveInside(repo.root, relativePath)
         // Arquivo que só existe em outro commit (ou foi removido) não tem o que abrir no disco.
@@ -654,7 +667,7 @@ export class Backend {
       }
       case 'app:testEditor': {
         // Argumentos: [configuração, root?]
-        const setting = String(args[0] ?? '')
+        const setting = text(args[0])
         // Com repositório aberto, testa o mesmo caminho de "Abrir no editor": um arquivo, por caminho absoluto.
         const repo = this.repoAt(args[1])
         if (repo) {
@@ -679,7 +692,7 @@ export class Backend {
       case 'app:defaultCloneFolder':
         return host.documentsDir()
       case 'app:cloneRepository': {
-        const path = await cloneRepository(String(args[0] ?? ''), String(args[1] ?? ''), String(args[2] ?? ''))
+        const path = await cloneRepository(text(args[0]), text(args[1]), text(args[2]))
         return this.setRepository(await GitRepository.open(path))
       }
       case 'app:gitIdentity':
@@ -690,22 +703,20 @@ export class Backend {
         const scope = args[0] as GitConfigScope
         const identity = args[1] as GitIdentity
         return setIdentity(host.homeDir(), this.repoAt(args[2])?.root ?? null, scope === 'local' ? 'local' : 'global', {
-          name: String(identity?.name ?? ''),
-          email: String(identity?.email ?? '')
+          name: text(identity?.name),
+          email: text(identity?.email)
         })
       }
       case 'app:runGit': {
         // Argumentos: [linha de comando, root?]; com `root`, só o repositório aberto com ele (nunca cai no ativo).
-        const repo = this.repoAt(args[1])
-        if (!repo) throw new Error(t('main.noRepository'))
-        return runTerminalCommand(repo.root, String(args[0] ?? ''))
+        const repo = this.repoOrFail(args[1])
+        return runTerminalCommand(repo.root, text(args[0]))
       }
       case 'repo:invoke': {
         // Argumentos: [método, argumentos do método, root?]; sem root, vale o repositório ativo.
         const method = args[0] as RepoMethod
         if (!this.allowed.has(method)) throw new Error(t('main.unknownOperation', { method }))
-        const repo = this.repoAt(args[2])
-        if (!repo) throw new Error(t('main.noRepository'))
+        const repo = this.repoOrFail(args[2])
         // Dashboards: o cache responde sem o `git log` quando a história não mudou (chave em analyticsKey).
         // Argumentos do método: [opções]. O resultado já sai no formato colunar.
         if (method === 'analytics') return this.analyticsCache.get(repo, ((args[1] as unknown[] | undefined)?.[0] ?? {}) as AnalyticsOptions)

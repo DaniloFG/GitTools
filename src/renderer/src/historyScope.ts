@@ -41,9 +41,15 @@ export function scopeKey(scope: HistoryScope): string {
   return scope.kind === 'ref' ? `ref:${scope.ref}` : scope.kind === 'refs' ? `refs:${scope.refs.join('\n')}` : scope.kind
 }
 
-/** Opções do `git log` para o escopo. */
-export function scopeLogOptions(scope: HistoryScope): LogOptions {
-  return scope.kind === 'all' ? { all: true } : scope.kind === 'head' ? {} : scope.kind === 'ref' ? { ref: scope.ref } : { refs: scope.refs }
+/** Opções do `git log` para o escopo. `revOf` troca o nome da branch pela revisão sem ambiguidade (`revsOf`). */
+export function scopeLogOptions(scope: HistoryScope, revOf: (name: string) => string = (name) => name): LogOptions {
+  return scope.kind === 'all'
+    ? { all: true }
+    : scope.kind === 'head'
+      ? {}
+      : scope.kind === 'ref'
+        ? { ref: revOf(scope.ref) }
+        : { refs: scope.refs.map((ref) => revOf(ref)) }
 }
 
 /** Tamanho de cada página do histórico (a primeira leitura também usa este número). */

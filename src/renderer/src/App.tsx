@@ -23,16 +23,13 @@ import {
   type View,
   type WorkspaceApi
 } from './context'
-import { ChangesView } from './components/ChangesView'
 import { CommitPanes, type FileFocus, type WipFocus } from './components/CommitDetails'
 import { CommitList } from './components/CommitList'
 import { ContextMenu, type MenuItem, type MenuState } from './components/ContextMenu'
 // Só tipos: a tela de diálogos é carregada sob demanda (ver lazyScreens.ts).
 import type { ConfirmRequest, DialogScope, DialogState } from './components/Dialogs'
-import { CherryPickStudio, CloneDialog, CompareView, ConflictsScreen, Dashboards, DialogHost, RebaseEditor, SettingsCenter, ShortcutsHelp, Tour } from './lazyScreens'
+import { CherryPickStudio, ChangesView, CloneDialog, CompareView, ConflictsScreen, Dashboards, DialogHost, FilesPanes, GitLogView, preloadWorkScreensLater, RebaseEditor, SettingsCenter, ShortcutsHelp, Tour } from './lazyScreens'
 import type { TourProps } from './components/Tour'
-import { FilesPanes } from './components/FilesView'
-import { GitLogView } from './components/GitLogView'
 import { KeyboardShortcuts } from './components/KeyboardShortcuts'
 import { ConflictFlowProvider, type ConflictFocus } from './components/ConflictFlow'
 import { OperationBanner } from './components/OperationBanner'
@@ -58,6 +55,7 @@ import { shouldOpenOnStartup } from './conflictScreenPolicy'
 import { createSingleFlight, SKIPPED } from './singleFlight'
 import { dropSession, getSession, isOwnEcho, peekSession, planFor, sessionState, trimSessions, type Wants } from './repoSession'
 import { canLoadMoreLog, checkedRefs, logLimitFor, nextLogPage, scopeKey, scopeLogOptions, scopeOfRefs, type HistoryScope } from './historyScope'
+import { revsOf } from './branchRev'
 import { REPO_VIEWS, SCREEN_IDS, viewAvailable, type ViewId } from './dock'
 import { forgetScreen, openScreen, readScreen, setScreenRoot } from './dockStore'
 import { parseChangesMode, type ChangesMode } from './changesMode'
@@ -831,6 +829,11 @@ function RepoView({ repo, several, workspace, settings, onSummary, notify, appMo
   /** Chamadas presas a este repositório: uma leitura em andamento nunca termina no repositório de outra aba. */
   const gitOn = useMemo(() => gitFor(repo.root), [repo.root])
   const [data, setData] = useState<RepoData | null>(() => session.data)
+  const hasData = data !== null
+  // Com os dados, a primeira tela já pode ser desenhada: as telas de trabalho baixam com o navegador livre.
+  useEffect(() => {
+    if (hasData) preloadWorkScreensLater()
+  }, [hasData])
   const [changesMode] = useLayout<ChangesMode>('pref.changesMode', parseChangesMode)
   const [scope, setScope] = useState<HistoryScope>(() => session.ui.scope)
   const [selected, setSelected] = useState<string[]>(() => session.ui.selected)
@@ -1038,7 +1041,7 @@ function RepoView({ repo, several, workspace, settings, onSummary, notify, appMo
         const cached = session.logCache?.key === key ? session.logCache.log : null
         if (cached) log = cached
         else {
-          const fetched = await gitOn.log({ ...scopeLogOptions(s), limit }).catch((e) => {
+          const fetched = await gitOn.log({ ...scopeLogOptions(s, revsOf(branches)), limit }).catch((e) => {
             toast('error', errorMessage(e))
             return null
           })
@@ -1096,7 +1099,7 @@ function RepoView({ repo, several, workspace, settings, onSummary, notify, appMo
     const page = nextLogPage(prev.log.length)
     const reading = (async () => {
       try {
-        const fetched = await gitOn.log({ ...scopeLogOptions(s), ...page })
+        const fetched = await gitOn.log({ ...scopeLogOptions(s, revsOf(prev.branches)), ...page })
         // Mudou enquanto lia (leitura completa, troca de escopo, repositório descartado): a página já não se aplica.
         if (session.data?.log !== prev.log || scopeKey(scopeRef.current) !== scopeKey(s)) return
         const log = [...prev.log, ...fetched]

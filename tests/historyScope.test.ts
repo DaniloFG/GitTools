@@ -49,6 +49,14 @@ describe('escopo do histórico (branches marcadas)', () => {
     expect(scopeKey({ kind: 'refs', refs: ['a', 'b'] })).not.toBe(scopeKey({ kind: 'refs', refs: ['a'] }))
   })
 
+  it('converte os nomes em revisão só nas opções do git log (#294)', () => {
+    const revOf = (name: string) => (name === 'x' ? 'heads/x' : name)
+    expect(scopeLogOptions({ kind: 'ref', ref: 'x' }, revOf)).toEqual({ ref: 'heads/x' })
+    expect(scopeLogOptions({ kind: 'refs', refs: ['x', 'main'] }, revOf)).toEqual({ refs: ['heads/x', 'main'] })
+    expect(scopeLogOptions(ALL_SCOPE, revOf)).toEqual({ all: true })
+    expect(scopeKey({ kind: 'ref', ref: 'x' })).toBe('ref:x')
+  })
+
   it('a linha das alterações só aparece se o HEAD está entre as branches listadas', () => {
     expect(showsWorkingChanges(ALL_SCOPE, 'main')).toBe(true)
     expect(showsWorkingChanges({ kind: 'ref', ref: 'dev' }, 'main')).toBe(false)

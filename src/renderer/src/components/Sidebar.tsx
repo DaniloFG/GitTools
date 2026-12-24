@@ -277,13 +277,16 @@ function TagsPanel() {
   const handlers = useRef({} as TagHandlers)
   handlers.current = {
     selectCommit,
-    menu: (e, name) =>
+    menu: (e, name) => {
+      // Com uma branch de mesmo nome, só a `rev` atinge a tag.
+      const rev = data.tags.find((tag) => tag.name === name)?.rev ?? name
       showMenu(e, [
-        { label: t('sidebar.menu.checkoutDetached'), onClick: () => actions.checkout(name) },
-        { label: t('sidebar.menu.newBranchFromTag'), onClick: () => actions.createBranch(name) },
+        { label: t('sidebar.menu.checkoutDetached'), onClick: () => actions.checkout(rev) },
+        { label: t('sidebar.menu.newBranchFromTag'), onClick: () => actions.createBranch(rev) },
         'separator',
         { label: t('sidebar.menu.deleteTag'), onClick: () => actions.deleteTag(name) }
       ])
+    }
   }
   const [mode] = useFileViewMode()
   const [open, setOpen] = useLayout('sidebar.tags.open', (value) => (typeof value === 'boolean' ? value : true))

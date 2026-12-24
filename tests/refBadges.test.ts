@@ -47,18 +47,16 @@ describe('groupRefs', () => {
     ])
   })
 
-  // O app preenche `remote` só com a primeira parte do nome (`fullRef.split('/')[2]`): num remoto `my/remote`, o campo é
-  // `my`. Por isso essa remota só agrupa pelo upstream, nunca pelo nome.
-  it('remoto com barra no nome agrupa pelo upstream, com o nome completo no segmento', () => {
-    const branches = mapa(local('main', 'my/remote/main'), remota('my', 'remote/main'))
+  it('remoto com barra no nome agrupa pelo nome, com o remoto inteiro no rótulo', () => {
+    const branches = mapa(local('main'), remota('my/remote', 'main'))
     expect(groupRefs(['main', 'my/remote/main'], branches)).toEqual([
-      { ref: 'main', remotes: [{ name: 'my/remote/main', label: 'my/remote/main' }] }
+      { ref: 'main', remotes: [{ name: 'my/remote/main', label: 'my/remote' }] }
     ])
   })
 
-  it('remoto com barra no nome sem upstream igual fica solto', () => {
-    const branches = mapa(local('main'), remota('my', 'remote/main'))
-    expect(groupRefs(['main', 'my/remote/main'], branches)).toEqual([{ ref: 'main' }, { ref: 'my/remote/main' }])
+  it('remoto com barra no nome, outro nome de branch e sem upstream fica solto', () => {
+    const branches = mapa(local('main'), remota('my/remote', 'dev'))
+    expect(groupRefs(['main', 'my/remote/dev'], branches)).toEqual([{ ref: 'main' }, { ref: 'my/remote/dev' }])
   })
 
   it('upstream com nome diferente agrupa, e o segmento mostra o nome completo da remota', () => {

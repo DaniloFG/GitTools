@@ -9,7 +9,7 @@
 import { execFileSync, spawn } from 'node:child_process'
 import { closeSync, mkdirSync, openSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { compararArvores, FASE_IGUAL, fasesDoPlano, formatarRelatorio, montarRelatorio, parseArgs, RAIZ, SAIDA, ultimasLinhas } from './lib.mjs'
+import { compararArvores, FASE_IGUAL, fasesDoPlano, formatarRelatorio, linhasDeFalha, montarRelatorio, parseArgs, RAIZ, SAIDA, ultimasLinhas } from './lib.mjs'
 
 const opcoes = parseArgs(process.argv.slice(2))
 if (opcoes.erro) {
@@ -66,7 +66,10 @@ for (const fase of fasesDoPlano(opcoes)) {
   console.log(`${ok ? 'OK   ' : 'FALHA'} ${fase.nome} (${ms} ms)`)
   if (!ok) {
     console.log(`--- fim de ${arquivo} (saída ${codigo}) ---`)
-    console.log(ultimasLinhas(readFileSync(arquivo, 'utf8'), 15))
+    const log = readFileSync(arquivo, 'utf8')
+    const falhas = linhasDeFalha(log, 15)
+    if (falhas) console.log(`${falhas}\n...`)
+    console.log(ultimasLinhas(log, 15))
     if (!opcoes.keepGoing) break
   }
 }

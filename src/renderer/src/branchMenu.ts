@@ -19,6 +19,8 @@ export function useBranchMenu(onScope: (scope: HistoryScope) => void, { forcePus
 
   return (branch: BranchInfo): MenuItem[] => {
     const isRemote = !!branch.remote
+    // Para o git, a revisão sem ambiguidade; rótulos e checkout ficam com o nome.
+    const rev = branch.rev ?? branch.name
     return [
       {
         label: isRemote ? t('sidebar.menu.checkoutRemote', { branch: branch.name }) : t('sidebar.menu.checkoutBranch', { branch: branch.name }),
@@ -29,8 +31,8 @@ export function useBranchMenu(onScope: (scope: HistoryScope) => void, { forcePus
       'separator',
       ...(head && !branch.current
         ? [
-            { label: t('actions.branchDrop.merge', { source: branch.name, target: head }), onClick: () => run(t('busy.merge', { ref: branch.name }), () => git.merge(branch.name, head)) },
-            ...(isRemote ? [] : [{ label: t('actions.branchDrop.rebase', { source: head, target: branch.name }), onClick: () => run(t('busy.rebase', { ref: head }), () => git.rebase(head, branch.name)) }]),
+            { label: t('actions.branchDrop.merge', { source: branch.name, target: head }), onClick: () => run(t('busy.merge', { ref: branch.name }), () => git.merge(rev, head)) },
+            ...(isRemote ? [] : [{ label: t('actions.branchDrop.rebase', { source: head, target: branch.name }), onClick: () => run(t('busy.rebase', { ref: head }), () => git.rebase(head, rev)) }]),
             {
               label: t('sidebar.menu.cherryAll', { target: head }),
               onClick: () => actions.branchOntoBranch(branch.name, head, isRemote)

@@ -113,6 +113,12 @@ export interface GroupNode {
    * do grupo e nunca a `active`; ausente quando vazia.
    */
   recent?: ViewId[]
+  /**
+   * Aba escolhida em cada tela. Com um painel fixado, duas telas mostram o mesmo painel, e `active` e `recent` não
+   * dizem em qual delas ele foi escolhido: sem isto, o que se escolhe numa tela tomaria o lugar da aba de outra.
+   * Só telas conhecidas e painéis do grupo; ausente quando vazia.
+   */
+  chosen?: Partial<Record<ScreenId, ViewId>>
 }
 
 export interface SplitNode {
@@ -149,12 +155,13 @@ export interface DockState {
 const isView = (v: unknown): v is ViewId => typeof v === 'string' && (VIEW_IDS as readonly string[]).includes(v)
 const isPositive = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v) && v > 0
 
-const group = (id: string, views: ViewId[], active?: ViewId, recent?: ViewId[]): GroupNode => ({
+const group = (id: string, views: ViewId[], active?: ViewId, recent?: ViewId[], chosen?: GroupNode['chosen']): GroupNode => ({
   kind: 'group',
   id,
   views,
   ...(active ? { active } : {}),
-  ...(recent?.length ? { recent } : {})
+  ...(recent?.length ? { recent } : {}),
+  ...(chosen ? { chosen } : {})
 })
 const split = (id: string, dir: Dir, sizes: number[], children: DockNode[]): SplitNode => ({ kind: 'split', id, dir, sizes, children })
 
@@ -277,13 +284,24 @@ function cleanRecent(value: unknown, views: ViewId[], active?: ViewId): ViewId[]
   return [...new Set(value.filter((v): v is ViewId => isView(v) && v !== active && views.includes(v)))]
 }
 
+/** Escolhas por tela válidas de um grupo: só telas conhecidas e painéis dele; nada quando não sobra nenhuma. */
+function cleanChosen(value: unknown, views: ViewId[]): GroupNode['chosen'] {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined
+  const out: NonNullable<GroupNode['chosen']> = {}
+  for (const screen of SCREEN_IDS) {
+    const view = (value as Record<string, unknown>)[screen]
+    if (isView(view) && views.includes(view)) out[screen] = view
+  }
+  return Object.keys(out).length ? out : undefined
+}
+
 function parseNode(value: unknown, seen: Set<ViewId>, ids: Set<string>, depth: number): DockNode | null {
   if (!value || typeof value !== 'object' || depth > 24) return null
   const raw = value as Record<string, unknown>
   if (raw.kind === 'group') {
     const views = Array.isArray(raw.views) ? raw.views.filter((v): v is ViewId => isView(v) && !seen.has(v) && !!seen.add(v)) : []
     const active = isView(raw.active) && views.includes(raw.active) ? raw.active : undefined
-    return group(uniqueId(raw.id, ids, `g${ids.size + 1}`), views, active, cleanRecent(raw.recent, views, active))
+    return group(uniqueId(raw.id, ids, `g${ids.size + 1}`), views, active, cleanRecent(raw.recent, views, active), cleanChosen(raw.chosen, views))
   }
   if (raw.kind === 'split' && Array.isArray(raw.children)) {
     const id = uniqueId(raw.id, ids, `d${ids.size + 1}`)
@@ -307,7 +325,7 @@ export function normalize(node: DockNode | null): DockNode | null {
   if (node.kind === 'group') {
     if (node.views.length === 0) return null
     const active = node.active && node.views.includes(node.active) ? node.active : undefined
-    return group(node.id, node.views, active, cleanRecent(node.recent, node.views, active))
+    return group(node.id, node.views, active, cleanRecent(node.recent, node.views, active), cleanChosen(node.chosen, node.views))
   }
   const children: DockNode[] = []
   const sizes: number[] = []
@@ -334,7 +352,7 @@ export function normalize(node: DockNode | null): DockNode | null {
 
 function clone<T extends DockNode>(node: T): T {
   return (node.kind === 'group'
-    ? { ...node, views: [...node.views], ...(node.recent ? { recent: [...node.recent] } : {}) }
+    ? { ...node, views: [...node.views], ...(node.recent ? { recent: [...node.recent] } : {}), ...(node.chosen ? { chosen: { ...node.chosen } } : {}) }
     : { ...node, sizes: [...node.sizes], children: node.children.map(clone) }) as T
 }
 
@@ -377,13 +395,25 @@ function placeMissing(state: DockState, view: ViewId) {
   home.views.push(view)
 }
 
-/** Escolhe a aba de um grupo já copiado, guardando a anterior para as telas em que a nova não aparece. */
-function choose(g: GroupNode, view: ViewId) {
+/**
+ * Escolhe, na tela dada, a aba de um grupo já copiado, guardando a anterior para as telas em que a nova não aparece.
+ * `state` é o arranjo antes da mudança: as outras telas que mostram o painel (só há com fixados) têm registrada a aba
+ * que estava à frente nelas, senão a nova `active` tomaria o lugar dela.
+ */
+function choose(state: DockState, g: GroupNode, view: ViewId, screen: ScreenId) {
+  const old = groupsOf(state.root).find((x) => x.id === g.id)!
+  for (const other of SCREEN_IDS) {
+    if (other === screen || !inScreen(state, view, other)) continue
+    // Vale também sobre uma escolha que hoje não está à vista: sem isto a tela cairia na `active` nova.
+    const front = effectiveActive(old, (v) => inScreen(state, v, other), other)
+    if (front) g.chosen = { ...g.chosen, [other]: front }
+  }
   const before = g.active && g.active !== view ? [g.active] : []
   const recent = [...before, ...(g.recent ?? []).filter((v) => v !== view && v !== g.active)]
   g.active = view
   if (recent.length) g.recent = recent
   else delete g.recent
+  g.chosen = { ...g.chosen, [screen]: view }
 }
 
 // ------------------------------------------------------------------------------------ mover
@@ -405,9 +435,10 @@ const EDGE_SHARE = 0.25
 
 /**
  * Move um painel. Dentro do mesmo grupo, `index` se refere à lista antes da mudança (o lugar onde a aba
- * foi solta). O painel movido fica visível; grupos que ficam vazios somem e a árvore se ajusta.
+ * foi solta). Grupos que ficam vazios somem e a árvore se ajusta. `screen` é a tela em que o painel foi movido: é nela
+ * que ele fica escolhido no grupo de destino e, se é a tela dele, volta a aparecer caso estivesse escondido.
  */
-export function moveView(state: DockState, view: ViewId, target: DropTarget): DockState {
+export function moveView(state: DockState, view: ViewId, target: DropTarget, screen: ScreenId = screenOf(view)): DockState {
   const source = findGroup(state, view)
   if (!source) return state
   const targetGroup = target.kind === 'edge' ? null : target.group
@@ -426,7 +457,7 @@ export function moveView(state: DockState, view: ViewId, target: DropTarget): Do
     let at = target.index ?? to.views.length
     if (to === from && oldIndex < at) at -= 1
     to.views.splice(Math.max(0, Math.min(at, to.views.length)), 0, view)
-    choose(to, view)
+    choose(state, to, view, screen)
   } else if (target.kind === 'split') {
     const to = groupsOf(next.root).find((g) => g.id === target.group)
     if (!to) return state
@@ -452,7 +483,7 @@ export function moveView(state: DockState, view: ViewId, target: DropTarget): Do
       next.root = split(newId(next, 'd'), dir, startsLine(target.side) ? [EDGE_SHARE, 1 - EDGE_SHARE] : [1 - EDGE_SHARE, EDGE_SHARE], startsLine(target.side) ? [fresh, root] : [root, fresh])
     }
   }
-  next.hidden = next.hidden.filter((v) => v !== view)
+  if (screenOf(view) === screen) next.hidden = next.hidden.filter((v) => v !== view)
   next.root = normalize(next.root) ?? defaultDock().root
   next.screenSizes = pruneScreenSizes(next.screenSizes, next.root)
   return next
@@ -478,16 +509,22 @@ export function hideView(state: DockState, view: ViewId): DockState {
   return state.hidden.includes(view) ? state : { ...state, hidden: [...state.hidden, view] }
 }
 
-/** Torna o painel visível e o escolhe como aba do grupo dele. */
-export function activateView(state: DockState, view: ViewId): DockState {
+/**
+ * Escolhe o painel, na tela dada, como aba do grupo dele. Na tela dele, um painel escondido volta a aparecer; escolhê-lo
+ * numa tela em que está fixado não o reabre na dele (`hidden` só vale lá, ver `inScreen`).
+ */
+export function activateView(state: DockState, view: ViewId, screen: ScreenId = screenOf(view)): DockState {
   const g = findGroup(state, view)
   if (!g) return state
-  // Já está à frente (a escolhida, ou a primeira quando nenhuma foi escolhida): nada a mudar. Sem escolhida mas com
-  // recentes, quem está à frente depende delas: a escolha precisa ser gravada.
-  if ((g.active === view || (!g.active && !g.recent && g.views[0] === view)) && !state.hidden.includes(view)) return state
+  // Já está à frente na tela: nada a mudar. Com a escolha da tela gravada, só ela decide; sem ela, vale a escolhida,
+  // ou a primeira quando nenhuma foi escolhida. Sem escolhida mas com recentes, quem está à frente depende delas: a
+  // escolha precisa ser gravada.
+  const reopen = screenOf(view) === screen && state.hidden.includes(view)
+  const own = g.chosen?.[screen]
+  if ((own ? own === view : g.active === view || (!g.active && !g.recent && g.views[0] === view)) && !reopen) return state
   const next = cloneDock(state)
-  choose(findGroup(next, view)!, view)
-  next.hidden = next.hidden.filter((v) => v !== view)
+  choose(state, findGroup(next, view)!, view, screen)
+  if (reopen) next.hidden = next.hidden.filter((v) => v !== view)
   return next
 }
 
@@ -512,10 +549,10 @@ export const pinnedIn = (state: DockState, screen: ScreenId): ViewId[] => state.
  * um painel de outra tela passa a ficar fixado nesta, e só nesta.
  */
 export function revealIn(state: DockState, view: ViewId, screen: ScreenId): DockState {
-  if (screenOf(view) === screen) return activateView(state, view)
+  if (screenOf(view) === screen) return activateView(state, view, screen)
   const list = pinnedIn(state, screen)
   const next = list.includes(view) ? state : { ...state, pinned: { ...state.pinned, [screen]: [...list, view] } }
-  return activateView(next, view)
+  return activateView(next, view, screen)
 }
 
 /** Esconde um painel numa tela: o próprio painel fica escondido; um de outra tela deixa de ficar fixado nesta. */
@@ -575,9 +612,14 @@ export function sizesIn(state: DockState, split: SplitNode, screen?: ScreenId): 
 
 // ------------------------------------------------------------------------------------ o que aparece
 
-/** Aba que aparece no grupo: a escolhida, se visível; senão a escolhida antes dela que seja visível; senão a primeira visível. */
-export function effectiveActive(g: GroupNode, shown: (view: ViewId) => boolean): ViewId | null {
+/**
+ * Aba que aparece no grupo: a escolhida na tela `screen`, se visível; senão a escolhida por último (`active`), se
+ * visível; senão a escolhida antes dela que seja visível; senão a primeira visível.
+ */
+export function effectiveActive(g: GroupNode, shown: (view: ViewId) => boolean, screen?: ScreenId): ViewId | null {
   const visible = (view: ViewId) => g.views.includes(view) && shown(view)
+  const own = screen ? g.chosen?.[screen] : undefined
+  if (own && visible(own)) return own
   if (g.active && visible(g.active)) return g.active
   return g.recent?.find(visible) ?? g.views.find(shown) ?? null
 }
@@ -600,13 +642,13 @@ export type ShownNode = ShownGroup | ShownSplit
 
 /**
  * A árvore sem o que está escondido ou indisponível: grupos sem abas e divisões vazias somem. Com `screen`, os
- * pesos são os da tela (ver `sizesIn`).
+ * pesos (ver `sizesIn`) e a aba à frente de cada grupo (ver `effectiveActive`) são os da tela.
  */
 export function shownTree(state: DockState, shown: (view: ViewId) => boolean, screen?: ScreenId): ShownNode | null {
   const walk = (node: DockNode): ShownNode | null => {
     if (node.kind === 'group') {
       const views = node.views.filter(shown)
-      const active = effectiveActive(node, shown)
+      const active = effectiveActive(node, shown, screen)
       return active ? { kind: 'group', id: node.id, views, active } : null
     }
     const sizes = sizesIn(state, node, screen)

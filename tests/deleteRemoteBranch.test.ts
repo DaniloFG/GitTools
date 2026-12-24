@@ -42,6 +42,24 @@ describe('deleteRemoteBranch', () => {
     expect((await t.git('branch', '--format=%(refname:short)')).split('\n')).toContain('feature/x')
   })
 
+  it('com o par lido em branches(), apaga no remoto de barra no nome e não no outro (#295)', async () => {
+    const t = await withRemote()
+    const second = mkdtempSync(join(tmpdir(), 'gittools-delremote-'))
+    dirs.push(second)
+    await runGit(second, ['init', '-q', '--bare', '-b', 'main'])
+    await t.git('remote', 'add', 'my/remote', second)
+    await t.git('push', '-q', 'my/remote', 'main', 'feature/x')
+    await t.git('fetch', '-q', 'my/remote')
+
+    const branch = (await t.repo.branches()).find((b) => b.name === 'my/remote/feature/x')!
+    // O mesmo corte que a interface faz em `deleteRemoteBranch`.
+    await t.repo.deleteRemoteBranch(branch.remote!, branch.fullRef.slice('refs/remotes/'.length + branch.remote!.length + 1))
+
+    expect((await runGit(second, ['for-each-ref', '--format=%(refname:short)', 'refs/heads'])).stdout.trim()).toBe('main')
+    expect(await t.remoteHeads()).toEqual(['feature/x', 'main'])
+    expect((await t.git('branch', '--format=%(refname:short)')).split('\n')).toContain('feature/x')
+  })
+
   it('abre um único processo git', async () => {
     const t = await withRemote()
     const started: string[][] = []
