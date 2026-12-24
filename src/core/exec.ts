@@ -102,12 +102,16 @@ export function cleanMessage(text: string): string {
  * `core.warnAmbiguousRefs=true` é o padrão do git, fixado aqui porque a tela conta com ele: com `false` na
  * configuração do usuário, a tag homônima de uma branch sairia como `x` no `%(refname:short)`, e a tela atingiria a
  * branch no lugar da tag.
+ *
+ * `rebase.backend`: por patches (`apply`), o rebase e o `pull` com rebase gravam através de link simbólico, fora do
+ * repositório; o padrão do git (`merge`), não (#318). Vale também para o terminal; `rebase --apply` explícito segue valendo.
  */
 const BASE_ARGS = [
   '-c', 'core.quotepath=false',
   '-c', 'color.ui=false',
   '-c', 'advice.detachedHead=false',
-  '-c', 'core.warnAmbiguousRefs=true'
+  '-c', 'core.warnAmbiguousRefs=true',
+  '-c', 'rebase.backend=merge'
 ]
 
 /**

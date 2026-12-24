@@ -446,6 +446,18 @@ describe('GitRepository: processos git das operações que gravam na pasta de tr
   type Repo = Awaited<ReturnType<typeof withRemoteBranches>>
   const shaOf = async (t: Repo, rev: string) => (await t.git('rev-parse', rev)).trim()
 
+  /** Cherry-pick parado no primeiro commit, que conflita; o segundo só cria um arquivo. O estado já foi lido uma vez. */
+  async function stoppedPicks(t: Repo, count = 2) {
+    await t.git('checkout', '-q', '-b', 'picks')
+    await t.commit('conflita', { 'a.txt': 'da picks\n' })
+    await t.commit('cria', { 'p.txt': 'p\n' })
+    await t.git('checkout', '-q', 'main')
+    await t.commit('mexe', { 'a.txt': 'da main\n' })
+    const shas = [await shaOf(t, 'picks~1'), await shaOf(t, 'picks')]
+    await t.repo.cherryPickCommits('main', shas.slice(0, count))
+    expect((await t.repo.operationState()).kind).toBe('cherry-pick')
+  }
+
   const cases: { name: string; run: (t: Repo) => Promise<() => Promise<unknown>>; expected: (string | undefined)[] }[] = [
     {
       name: 'createBranch com checkout a partir de um ponto',
@@ -549,6 +561,43 @@ describe('GitRepository: processos git das operações que gravam na pasta de tr
       expected: [...HEAD_CHECK, 'stash']
     },
     {
+      name: 'abortar um cherry-pick parado',
+      run: async (t) => {
+        await stoppedPicks(t)
+        return () => t.repo.abortOperation()
+      },
+      expected: [...HEAD_CHECK, 'cherry-pick']
+    },
+    {
+      name: 'continuar a sequência de cherry-pick',
+      run: async (t) => {
+        await stoppedPicks(t)
+        t.write('a.txt', 'resolvido\n')
+        await t.git('add', 'a.txt')
+        return () => t.repo.continueOperation()
+      },
+      expected: ['status', ...LOG_CHECK, 'cherry-pick']
+    },
+    {
+      name: 'pular na sequência de cherry-pick',
+      run: async (t) => {
+        await stoppedPicks(t)
+        return () => t.repo.skipOperation()
+      },
+      expected: [...HEAD_CHECK, ...LOG_CHECK, 'cherry-pick']
+    },
+    {
+      // Nada falta repetir: sem revisões não há `log`, que sem elas leria o histórico inteiro.
+      name: 'concluir um cherry-pick de um commit só',
+      run: async (t) => {
+        await stoppedPicks(t, 1)
+        t.write('a.txt', 'resolvido\n')
+        await t.git('add', 'a.txt')
+        return () => t.repo.continueOperation()
+      },
+      expected: ['status', 'cherry-pick']
+    },
+    {
       name: 'pull',
       run: async (t) => {
         await t.git('checkout', '-q', 'x')
@@ -565,6 +614,9 @@ describe('GitRepository: processos git das operações que gravam na pasta de tr
     const operation = await run(t)
     const { processes } = await countGit(operation)
     expect(commands(processes)).toEqual(expected)
+    // O `runGit` só tira da fila o comando de rede que começa pelo subcomando: com uma opção antes dele, um `pull` lento
+    // ocuparia uma vaga e travaria as leituras da tela.
+    for (const args of processes) if (args.includes('pull')) expect(args[0]).toBe('pull')
     // Sem o `--no-all`, o `fetch.all` mudaria o que o `FETCH_HEAD` aponta.
     for (const args of processes) if (args[0] === 'fetch') expect(args).toEqual(['fetch', '--no-all'])
   })
