@@ -535,6 +535,12 @@ function withParents(path: string): string[] {
   return names.map((_, i) => names.slice(0, i + 1).join('/'))
 }
 
+/** As pastas acima dos caminhos, sem eles. */
+const foldersAbove = (paths: readonly string[]) => paths.flatMap((path) => withParents(path).slice(0, -1))
+
+/** O texto de um arquivo; vazio quando não dá para ler. */
+const readText = (path: string) => readFile(path, 'utf8').catch(() => '')
+
 /** Nomes das saídas com `-z` de um comando rodado em lotes. */
 function splitNul(results: readonly RunResult[]): string[] {
   return results.flatMap((r) => nulFields(r.stdout))
@@ -600,7 +606,7 @@ async function readFileHead(full: string, bytes: number): Promise<Buffer> {
 
 /** Linhas `pick` do `sequencer/todo`; sem o arquivo, nenhuma. */
 async function readPicks(todoPath: string): Promise<string[]> {
-  const todo = await readFile(todoPath, 'utf8').catch(() => '')
+  const todo = await readText(todoPath)
   return todo.split('\n').filter((l) => /^\s*pick\b/.test(l))
 }
 
@@ -1141,6 +1147,8 @@ export class GitRepository implements RepoApi {
     const untracked = new Set(status.unstaged.filter((f) => f.untracked).map((f) => f.path))
     const tracked = paths.filter((p) => !untracked.has(p))
     const fresh = paths.filter((p) => untracked.has(p))
+    // O git do Windows lista e apaga através de uma junção. Só as pastas: o próprio arquivo pode ser um link a descartar.
+    if (onWindows()) await this.assertNotThroughLink(foldersAbove(fresh))
     await this.gitPaths(['restore', '--worktree'], tracked, true)
     await this.gitPaths(['clean', '-f', '-q'], fresh, false)
   }
@@ -1434,7 +1442,7 @@ export class GitRepository implements RepoApi {
     let blocked: string[]
     if (onWindows()) blocked = (await this.looseLinks(links, [])).loose
     else {
-      const crossed = new Set(paths.flatMap((path) => withParents(path).slice(0, -1)))
+      const crossed = new Set(foldersAbove(paths))
       blocked = links.filter((link) => crossed.has(link))
     }
     if (merged) {
@@ -1456,7 +1464,8 @@ export class GitRepository implements RepoApi {
    * com junção solta no caminho). Um processo.
    */
   private async assertLog(revs: string[], range = false): Promise<void> {
-    if (!onWindows()) return
+    // Sem revisão nenhuma o `log` leria o histórico do HEAD.
+    if (!onWindows() || !revs.length) return
     const args = [...TOUCHED_ARGS, '-m', ...(range ? [] : ['--first-parent', '--no-walk'])]
     const stdout = await this.output(args, { input: revs.join('\n') })
     await this.assertNotThroughLink(nulFields(stdout))
@@ -1480,6 +1489,37 @@ export class GitRepository implements RepoApi {
       return []
     })
     await this.assertNotThroughLink(paths)
+  }
+
+  /**
+   * Antes de retomar ou desfazer uma operação parada, só no Windows: a junção pode ter entrado no lugar de uma pasta que
+   * a operação tirou do disco. Abortar e pular passam por um `reset`, continuar e pular repetem commits, e os três
+   * devolvem o autostash. No rebase vale a mesma faixa conferida no começo dele, mais o que a lista trouxer de fora. A
+   * recusa não prende: tirada a junção do caminho listado, a mesma ação conclui.
+   */
+  private async assertResume(kind: OperationState['kind'], action: 'abort' | 'skip' | 'continue'): Promise<void> {
+    if (!onWindows()) return
+    const dir = await this.gitDir()
+    // Só sha: o conteúdo é do repositório, e o que não for sha viraria opção ou esvaziaria a lista de revisões.
+    const read = async (name: string, wanted = /^[\da-f]{40,}$/): Promise<string[]> =>
+      (await readText(join(dir, name))).trim().match(wanted) ?? []
+    const rebase = kind === 'rebase'
+    // Só uma das duas pastas do rebase existe, conforme o jeito dele.
+    const state = async (name: string) => [...(await read(`rebase-merge/${name}`)), ...(await read(`rebase-apply/${name}`))]
+    const [start] = rebase ? await state('orig-head') : kind === 'merge' ? [] : await read('sequencer/head')
+    const revs = await (rebase ? state('autostash') : read('MERGE_AUTOSTASH'))
+    // O abort de uma sequência volta ao começo dela, e não ao HEAD.
+    if (action !== 'continue') await this.assertReset((action === 'abort' && start) || 'HEAD')
+    if (action !== 'abort' && kind !== 'merge') {
+      // Abreviado conforme o `core.abbrev`, que vai de 4 em diante.
+      const todo = await read(rebase ? 'rebase-merge/git-rebase-todo' : 'sequencer/todo', /(?<=^\s*\w+ (-\w )?)[\da-f]{4,}\b/gm)
+      // No `sequencer` a primeira linha é o commit parado, que o git não repete.
+      revs.push(...todo.slice(rebase ? 0 : 1))
+      const [onto] = rebase ? await state('onto') : []
+      // Separado da lista: ela pode repetir commits que o destino já tem, e o `^` os tiraria da conta.
+      if (onto) await this.assertReplay(onto, [start, `^${onto}`], true)
+    }
+    await this.assertLog(revs)
   }
 
   /** Só no Windows: o caminho pedido pode ser pasta no commit, e o git grava tudo o que há dentro. Um processo. */
@@ -1562,7 +1602,7 @@ export class GitRepository implements RepoApi {
       if (kind === 'link') links.add(path)
     }
     await mapLimit(paths, DISK_CHECKS_AT_ONCE, async (path) => {
-      for (const dir of withParents(path).slice(0, -1)) {
+      for (const dir of foldersAbove([path])) {
         let seen = folders.get(dir)
         if (!seen) folders.set(dir, (seen = look(dir)))
         const kind = await seen
@@ -2015,16 +2055,12 @@ export class GitRepository implements RepoApi {
   // --------------------------------------------- conflitos e operações
 
   async resolveConflict(path: string, resolution: ConflictResolution): Promise<void> {
-    if (resolution === 'resolved') {
-      await this.git(['add', '--', path])
-      return
-    }
     try {
-      await this.git(['checkout', `--${resolution}`, '--', path])
+      if (resolution !== 'resolved') await this.git(['checkout', `--${resolution}`, '--', path])
       await this.git(['add', '--', path])
     } catch (error) {
       // O lado escolhido removeu o arquivo: resolver = remover.
-      if (error instanceof GitError && /does not have (our|their) version/.test(error.message)) {
+      if (resolution !== 'resolved' && error instanceof GitError && /does not have (our|their) version/.test(error.message)) {
         await this.git(['rm', '-q', '--', path])
       } else throw error
     }
@@ -2100,16 +2136,13 @@ export class GitRepository implements RepoApi {
 
   /** Aplica a resolução a um lote de caminhos que estão em conflito (mesma regra de resolveConflict). */
   private async applyBulkResolution(paths: string[], resolution: ConflictResolution, stages: Map<string, Set<number>>): Promise<void> {
-    if (resolution === 'resolved') {
-      await this.git(['add', '--', ...paths])
-      return
-    }
+    const marking = resolution === 'resolved'
     const stage = resolution === 'ours' ? 2 : 3
-    const withSide = paths.filter((p) => stages.get(p)?.has(stage))
+    const withSide = paths.filter((p) => marking || stages.get(p)?.has(stage))
     // O lado escolhido removeu o arquivo: resolver = remover.
-    const withoutSide = paths.filter((p) => !stages.get(p)?.has(stage))
+    const withoutSide = paths.filter((p) => !withSide.includes(p))
     if (withSide.length) {
-      await this.git(['checkout', `--${resolution}`, '--', ...withSide])
+      if (!marking) await this.git(['checkout', `--${resolution}`, '--', ...withSide])
       await this.git(['add', '--', ...withSide])
     }
     if (withoutSide.length) await this.git(['rm', '-q', '--ignore-unmatch', '--', ...withoutSide])
@@ -2117,7 +2150,7 @@ export class GitRepository implements RepoApi {
 
   /** O arquivo ainda tem marcadores <<<<<<< no início de uma linha. Arquivo ausente conta como sem marcadores. */
   private async hasConflictMarkers(path: string): Promise<boolean> {
-    const text = await readFile(await resolveInsideReal(this.root, path), 'utf8').catch(() => '')
+    const text = await readText(await resolveInsideReal(this.root, path))
     return /^<{7}(?: |$)/m.test(text)
   }
 
@@ -2132,12 +2165,14 @@ export class GitRepository implements RepoApi {
     }
     const command = commands[op.kind]
     if (!command) throw failure('core.noOperation')
+    await this.assertResume(op.kind, 'continue')
     return this.runOperation(command, () => t('core.operationDone'))
   }
 
   async skipOperation(): Promise<OperationResult> {
     const op = await this.operationState()
     if (op.kind === 'none' || op.kind === 'merge') throw failure('core.cannotSkip')
+    await this.assertResume(op.kind, 'skip')
     return this.runOperation([op.kind, '--skip'], () => t('core.commitSkipped'))
   }
 
@@ -2152,6 +2187,7 @@ export class GitRepository implements RepoApi {
       }
       throw failure('core.noOperation')
     }
+    await this.assertResume(op.kind, 'abort')
     await this.git([op.kind, '--abort'])
   }
 
@@ -2203,6 +2239,10 @@ export class GitRepository implements RepoApi {
         if (!/^(false|no|off|0)?$/i.test(rebase)) throw error
         await this.assertNoLooseLinks('FETCH_HEAD', 'merge')
       }
+      // Com mais de uma `branch.<nome>.merge` o `pull` junta todas, e o nome `FETCH_HEAD` só diz a primeira.
+      const fetched = await readFile(join(await this.gitDir(), 'FETCH_HEAD'), 'utf8')
+      const heads = nonEmptyLines(fetched).filter((line) => !line.includes('\tnot-for-merge\t'))
+      for (const line of heads.slice(1)) await this.assertNoLooseLinks(line.split('\t')[0], 'merge')
     }
     return this.runOperation(['pull', '--no-edit'], () => t('core.pullDone'))
   }

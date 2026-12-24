@@ -667,3 +667,48 @@ describe('junção no caminho de um arquivo novo: conferência que falha por con
     })
   }
 })
+
+// Por patches (`rebase.backend=apply`) o git grava através do link em todo sistema: o app pede sempre o modo padrão (#318).
+describe('rebase com `rebase.backend=apply` na configuração', () => {
+  it('rebase não grava através do link', async (ctx) => {
+    const { t, outside } = await withJunction(ctx)
+    await t.commit('na main', { 'main.txt': 'm\n' })
+    await t.git('config', 'rebase.backend', 'apply')
+    await t.repo.rebase('x', 'main').catch(() => undefined)
+    expect(workingFiles(outside)).toEqual({})
+  })
+
+  it('pull com rebase não grava através do link', async (ctx) => {
+    const { t, outside } = await withJunction(ctx, {
+      arrange: async (t) => {
+        // O `cache` nasce e morre nos commits locais, e o rebase para num conflito entre os dois: o que ele gravou fica.
+        await t.publish({ 'a.txt': 'do servidor\n' })
+        await t.git('checkout', '-q', 'x')
+        await t.commit('cria', { [ITEM]: 'da x\n' })
+        await t.commit('conflita', { 'a.txt': 'da x\n' })
+        await t.git('rm', '-q', '-r', 'cache')
+        await t.git('commit', '-q', '-m', 'apaga')
+        await t.git('config', 'rebase.backend', 'apply')
+        await t.git('config', 'pull.rebase', 'true')
+      }
+    })
+    await t.repo.pull().catch(() => undefined)
+    expect(workingFiles(outside)).toEqual({})
+  })
+})
+
+describe('marcar um conflito como resolvido', () => {
+  it('uma falha do `add` sobe, mesmo que o nome do arquivo imite a mensagem de lado ausente', async () => {
+    const t = await withRemote()
+    const file = 'does not have our version.txt'
+    await t.commitLocal({ [file]: 'da x\n' })
+    await t.commit('na main', { [file]: 'da main\n' })
+    await t.git('merge', '-q', 'x').catch(() => undefined)
+    // UTF-16 sem a marca de ordem de bytes: o git recusa o `add` e cita o nome do arquivo.
+    t.write('.gitattributes', '*.txt working-tree-encoding=UTF-16\n')
+    t.write(file, 'resolvido\n')
+
+    await expect(t.repo.resolveConflict(file, 'resolved')).rejects.toThrow()
+    expect(workingFiles(t.dir)[file]).toBe('resolvido\n')
+  })
+})
