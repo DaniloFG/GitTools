@@ -696,3 +696,19 @@ describe('rebase com `rebase.backend=apply` na configuração', () => {
     expect(workingFiles(outside)).toEqual({})
   })
 })
+
+describe('marcar um conflito como resolvido', () => {
+  it('uma falha do `add` sobe, mesmo que o nome do arquivo imite a mensagem de lado ausente', async () => {
+    const t = await withRemote()
+    const file = 'does not have our version.txt'
+    await t.commitLocal({ [file]: 'da x\n' })
+    await t.commit('na main', { [file]: 'da main\n' })
+    await t.git('merge', '-q', 'x').catch(() => undefined)
+    // UTF-16 sem a marca de ordem de bytes: o git recusa o `add` e cita o nome do arquivo.
+    t.write('.gitattributes', '*.txt working-tree-encoding=UTF-16\n')
+    t.write(file, 'resolvido\n')
+
+    await expect(t.repo.resolveConflict(file, 'resolved')).rejects.toThrow()
+    expect(workingFiles(t.dir)[file]).toBe('resolvido\n')
+  })
+})

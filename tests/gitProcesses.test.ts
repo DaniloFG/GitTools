@@ -614,6 +614,9 @@ describe('GitRepository: processos git das operações que gravam na pasta de tr
     const operation = await run(t)
     const { processes } = await countGit(operation)
     expect(commands(processes)).toEqual(expected)
+    // O `runGit` só tira da fila o comando de rede que começa pelo subcomando: com uma opção antes dele, um `pull` lento
+    // ocuparia uma vaga e travaria as leituras da tela.
+    for (const args of processes) if (args.includes('pull')) expect(args[0]).toBe('pull')
     // Sem o `--no-all`, o `fetch.all` mudaria o que o `FETCH_HEAD` aponta.
     for (const args of processes) if (args[0] === 'fetch') expect(args).toEqual(['fetch', '--no-all'])
   })

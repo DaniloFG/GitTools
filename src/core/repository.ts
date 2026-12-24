@@ -138,9 +138,6 @@ const isBinary = (buffer: Buffer): boolean => buffer.subarray(0, 8000).includes(
 
 /** Saída 1 é uma resposta ("não"), e não um erro. */
 const ONE_IS_NO: RunOptions = { okExitCodes: [0, 1] }
-
-/** O rebase por patches (`rebase.backend=apply`) grava através de link simbólico, fora do repositório; o padrão, não (#318). */
-const SAFE_REBASE = ['-c', 'rebase.backend=merge']
 const VERIFY = ['rev-parse', '--verify', '--quiet']
 const VERIFY_HEAD = [...VERIFY, 'HEAD']
 /** Refs de um `log` de todo o histórico; HEAD só entra quando existe. */
@@ -1721,7 +1718,7 @@ export class GitRepository implements RepoApi {
     await this.assertReplay(onto, [`${onto}..${branchRef(branch)}`], true)
     // Recriando merges de uma branch que não é a atual, a árvore antiga pode ter o que ela tem e o HEAD não.
     await this.assertNoLooseLinks(branchRef(branch), 'tree')
-    return this.runOperation([...SAFE_REBASE, 'rebase', onto, branch], () => t('core.rebaseDone', { branch, onto }))
+    return this.runOperation(['rebase', onto, branch], () => t('core.rebaseDone', { branch, onto }))
   }
 
   // ------------------------------------------------------------ cherry-pick
@@ -2063,7 +2060,7 @@ export class GitRepository implements RepoApi {
       await this.git(['add', '--', path])
     } catch (error) {
       // O lado escolhido removeu o arquivo: resolver = remover.
-      if (error instanceof GitError && /does not have (our|their) version/.test(error.message)) {
+      if (resolution !== 'resolved' && error instanceof GitError && /does not have (our|their) version/.test(error.message)) {
         await this.git(['rm', '-q', '--', path])
       } else throw error
     }
@@ -2247,7 +2244,7 @@ export class GitRepository implements RepoApi {
       const heads = nonEmptyLines(fetched).filter((line) => !line.includes('\tnot-for-merge\t'))
       for (const line of heads.slice(1)) await this.assertNoLooseLinks(line.split('\t')[0], 'merge')
     }
-    return this.runOperation([...SAFE_REBASE, 'pull', '--no-edit'], () => t('core.pullDone'))
+    return this.runOperation(['pull', '--no-edit'], () => t('core.pullDone'))
   }
 
   /** Remotes configurados, com a URL de buscar e a de enviar (que pode ser diferente). */
