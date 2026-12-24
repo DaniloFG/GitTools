@@ -231,7 +231,7 @@ export const zhCN: Messages = {
       partialTag: '部分'
     },
     scope: { all: '所有分支', head: '当前分支', ref: '分支：{ref}', refs: '已勾选 {count} 个分支' },
-    badge: { remote: '远程分支', local: '本地分支 — 可拖动，也可把项目拖放到这里' },
+    badge: { remote: '远程分支', local: '本地分支 — 可拖动，也可把项目拖放到这里', more: '另有 {count} 个' },
     search: {
       placeholder: '搜索分支、消息、作者、日期、时间或哈希…',
       help: '按分支或标签名、消息、作者、日期或时间（例如 2026/10/21、2026-10-21、14:30）或哈希开头筛选历史。Enter 跳到第一个结果；Esc 清除。',

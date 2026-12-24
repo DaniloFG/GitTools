@@ -233,7 +233,7 @@ export const ptBR = {
       partialTag: 'parcial'
     },
     scope: { all: 'Todas as branches', head: 'Branch atual', ref: 'Branch: {ref}', refs: { one: '1 branch marcada', other: '{count} branches marcadas' } },
-    badge: { remote: 'Branch remota', local: 'Branch local — arraste ou solte itens aqui' },
+    badge: { remote: 'Branch remota', local: 'Branch local — arraste ou solte itens aqui', more: 'e mais {count}' },
     search: {
       placeholder: 'Pesquisar branch, mensagem, autor, data, hora ou hash…',
       help: 'Filtra o histórico pelo nome da branch ou tag, pela mensagem, pelo autor, pela data ou hora (ex.: 21/10/2026, 2026-10-21, 14:30) ou pelo início do hash. Enter vai para o primeiro resultado; Esc limpa.',

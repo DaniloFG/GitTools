@@ -254,7 +254,9 @@ export function ConflictsScreen({ locale }: { locale: string }) {
     [showMenu, flow.resolveEvery] // eslint-disable-line react-hooks/exhaustive-deps
   )
 
-  const showChanges = useCallback(() => setView('changes'), [setView])
+  // Mostra o painel Commit mesmo que o usuário o tenha ocultado: o passo seguinte é concluir o merge por ele. Os outros
+  // painéis ocultos continuam ocultos.
+  const showChanges = useCallback(() => setView('changes', 'changes.commit'), [setView])
   const close = useCallback(() => setConflictsScreen(false), [setConflictsScreen])
 
   // Opção "fechar sozinha" (`conflictSummary`): a tela fecha quando a operação que ela acompanhava termina. Sem estado

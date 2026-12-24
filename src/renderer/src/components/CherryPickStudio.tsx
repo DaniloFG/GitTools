@@ -1,5 +1,6 @@
 import { memo, useEffect, useMemo, useRef, useState } from 'react'
 import type { BranchCommit, BranchInfo, ChangedFile, CrossApply, DiffSource, FileApplyMode, FileDiff, LineKey, OperationResult } from '../../../shared/types'
+import { revsOf } from '../branchRev'
 import { currentBranch, useAppActions, useBusy, useRepoData, type StudioRequest } from '../context'
 import { errorMessage, relativeDate, shortSha, statusLabel } from '../format'
 import { t, type MessageKey } from '../i18n'
@@ -139,10 +140,13 @@ export function CherryPickStudio({ request, onClose }: { request: StudioRequest;
     if (cross && otherBranches === null) return
     let cancelled = false
     const load = async (): Promise<BranchCommit[]> => {
+      // Revisão sem ambiguidade, das branches do repositório de origem. Lida na hora da carga: como antes, uma nova
+      // leitura das branches não relê os commits.
+      const revOf = revsOf(cross ? (otherBranches ?? []) : data.branches)
       if (cross) {
         // Outro repositório: os commits mais recentes da branch escolhida, sem marcar nenhum (nada é trazido sem ser escolhido).
         if (!source) return []
-        const list = await src.log({ ref: source, limit: CROSS_LIMIT })
+        const list = await src.log({ ref: revOf(source), limit: CROSS_LIMIT })
         return list.map((c) => ({ ...c, alreadyApplied: false }))
       }
       if (source === SELECTION) {
@@ -150,7 +154,7 @@ export function CherryPickStudio({ request, onClose }: { request: StudioRequest;
         return details.sort((a, b) => b.date - a.date).map((d) => ({ ...d, alreadyApplied: false }))
       }
       if (!source || !target || source === target) return []
-      return src.branchCommits(source, target)
+      return src.branchCommits(revOf(source), revOf(target))
     }
     load().then(
       (list) => {
@@ -286,7 +290,7 @@ export function CherryPickStudio({ request, onClose }: { request: StudioRequest;
       return
     }
     if (mode === 'branch') {
-      finish(await run(t('busy.cherryPickFrom', { ref: source }), () => gitFor(repo.root).cherryPickBranch(source, target, { recordOrigin })))
+      finish(await run(t('busy.cherryPickFrom', { ref: source }), () => gitFor(repo.root).cherryPickBranch(revsOf(data.branches)(source), target, { recordOrigin })))
     } else if (mode === 'commits') {
       finish(await run(t('busy.cherryPick'), () => gitFor(repo.root).cherryPickCommits(target, chosen.map((c) => c.sha), { recordOrigin, noCommit })))
     } else if (mode === 'files') {

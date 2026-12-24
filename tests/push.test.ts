@@ -78,6 +78,31 @@ describe('push com force', () => {
     expect(await t.remoteLog('feature')).toEqual(['outro rumo', 'primeiro'])
   })
 
+  it('envia outra branch para o upstream num remoto com barra no nome (#295)', async () => {
+    const t = await withRemote()
+    const second = tempDir()
+    await runGit(second, ['init', '-q', '--bare', '-b', 'main'])
+    await t.git('remote', 'add', 'my/remote', second)
+    await t.git('branch', 'feature')
+    await t.git('push', '-q', '-u', 'my/remote', 'feature:outro/nome')
+    await t.git('checkout', '-q', 'feature')
+    await t.commit('na feature', { 'f.txt': 'f\n' })
+    await t.git('checkout', '-q', 'main')
+
+    await t.repo.push(undefined, { branch: 'feature' })
+
+    expect((await runGit(second, ['log', '--format=%s', 'outro/nome'])).stdout.trim().split('\n')).toEqual(['na feature', 'primeiro'])
+    expect((await runGit(t.bare, ['for-each-ref', '--format=%(refname:short)', 'refs/heads'])).stdout.trim()).toBe('main')
+  })
+
+  it('recusa outra branch cujo upstream é uma local, sem enviar nada', async () => {
+    const t = await withRemote()
+    await t.git('branch', 'feature')
+    await t.git('branch', '-q', '--set-upstream-to=main', 'feature')
+    await expect(t.repo.push(undefined, { branch: 'feature' })).rejects.toThrow()
+    expect((await runGit(t.bare, ['for-each-ref', '--format=%(refname:short)', 'refs/heads'])).stdout.trim()).toBe('main')
+  })
+
   it('não aceita branch inexistente nem nome malformado', async () => {
     const t = await withRemote()
     await expect(t.repo.push(undefined, { branch: 'nao-existe' })).rejects.toThrow()

@@ -107,8 +107,11 @@ export interface AppActions {
   setDashboards(open: boolean): void
   /** Abre ou fecha a tela Conflitos (ocupa o lugar dos painéis, como os Dashboards). */
   setConflictsScreen(open: boolean): void
-  /** Troca para a tela. Não mexe no arranjo: os painéis escondidos continuam escondidos. */
-  setView(view: View): void
+  /**
+   * Troca para a tela. Não mexe no arranjo, exceto pelos painéis de `reveal`, que voltam e passam à frente: os outros
+   * escondidos continuam escondidos.
+   */
+  setView(view: View, ...reveal: ViewId[]): void
   /** Abre o diff de um arquivo numa janela própria do sistema. */
   openDiffWindow(request: DiffWindowRequest): void
   /** Volta todos os painéis, abas e colunas às posições e tamanhos padrão. Pergunta antes de voltar tudo ao padrão. */
